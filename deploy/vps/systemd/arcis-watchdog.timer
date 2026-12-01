@@ -1,1 +1,10 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/systemd/arcis-watchdog.timer
+[Unit]
+Description=Arcis health watchdog every 2 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

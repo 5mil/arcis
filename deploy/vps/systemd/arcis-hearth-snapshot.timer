@@ -1,1 +1,10 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/systemd/arcis-hearth-snapshot.timer
+[Unit]
+Description=Arcis hearth snapshot every 6 hours (Track B #11)
+
+[Timer]
+OnCalendar=*-*-* 01,07,13,19:20:00
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

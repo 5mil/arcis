@@ -1,1 +1,10 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/systemd/arcis-eval-guard.service
+[Unit]
+Description=Record promote-guard status (contains installed commit?) on pending improve proposals (track F #27/#31)
+
+[Service]
+Type=oneshot
+ExecStart=/opt/arcis-ops/bin/arcis-eval --guard-only
+Nice=10
+PrivateTmp=yes
+NoNewPrivileges=yes
+IPAddressDeny=any

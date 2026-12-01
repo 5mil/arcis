@@ -1,1 +1,23 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/ops/arcis-coven.logrotate
+/opt/coven/data/audit.log {
+    weekly
+    rotate 8
+    size 10M
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    create 0640 coven coven
+}
+
+/opt/coven/state/oldvps/tunnel.log
+/opt/coven/state/oldvps/files/*.log {
+    weekly
+    rotate 4
+    size 10M
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}

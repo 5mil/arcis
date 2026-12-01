@@ -1,1 +1,34 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/systemd/coven-improve-coder.service
+[Unit]
+Description=Coven Arcis self-improvement coder worker (admin-confirmed queue only, sandbox :8170, never promotes)
+After=network.target coven.service coven-bot.service
+
+[Service]
+TimeoutStartSec=1200
+Type=oneshot
+User=coven-improve
+Group=coven-improve
+UMask=0027
+Environment=HOME=/var/lib/coven-improve ZIG_GLOBAL_CACHE_DIR=/var/lib/coven-improve/.zig-cache
+ExecStart=/usr/bin/python3 /opt/coven/bin/coven-improve-worker.py --mode coder
+Restart=on-failure
+RestartSec=120
+RestartPreventExitStatus=0 1 2
+Nice=12
+CPUWeight=35
+MemoryMax=4G
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressAllow=localhost
+IPAddressDeny=any
+LockPersonality=yes
+ReadOnlyPaths=-/opt/coven/handoff -/opt/llama/models/catalog.json -/opt/zig -/opt/zig-0.16 -/opt/coven/bin/coven -/etc/coven-improve/worker-token
+ReadWritePaths=/var/lib/coven-improve
+StandardOutput=journal
+StandardError=journal

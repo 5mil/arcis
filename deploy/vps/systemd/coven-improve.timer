@@ -1,1 +1,10 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/systemd/coven-improve.timer
+[Unit]
+Description=Nightly Arcis self-improvement analysis (03:30 America/New_York, proposal-only)
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 America/New_York
+RandomizedDelaySec=15m
+Persistent=false
+
+[Install]
+WantedBy=timers.target

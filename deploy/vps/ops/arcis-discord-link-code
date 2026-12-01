@@ -1,1 +1,18 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/ops/arcis-discord-link-code
+#!/usr/bin/env python3
+"""Mint a one-time Discord link code for a coven user (admin bootstrap; same format as coven-bot bot/discord/link).
+Usage (root): arcis-discord-link-code <coven-user> [minutes, default 10, max 720]. Prints the code once."""
+import hashlib, json, os, pwd, grp, secrets, sys, time
+F = "/opt/coven/data/discord-bridge/links.json"
+user = sys.argv[1]
+mins = max(1, min(int(sys.argv[2]) if len(sys.argv) > 2 else 10, 720))
+d = json.load(open(F)) if os.path.exists(F) else {}
+d.setdefault("links", {}); d.setdefault("codes", {})
+now = int(time.time())
+d["codes"] = {k: v for k, v in d["codes"].items() if int(v.get("exp") or 0) > now}
+code = secrets.token_hex(4)
+d["codes"][hashlib.sha256(code.encode()).hexdigest()] = {"user": user, "exp": now + mins * 60}
+tmp = F + ".tmp"
+json.dump(d, open(tmp, "w"), indent=2)
+os.chmod(tmp, 0o660); os.chown(tmp, pwd.getpwnam("coven").pw_uid, grp.getgrnam("arcis-apps").gr_gid)
+os.replace(tmp, F)
+print(f"link {code}   (one-time, for coven user {user}, expires in {mins} min)")

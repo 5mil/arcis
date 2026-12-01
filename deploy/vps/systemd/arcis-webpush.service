@@ -1,1 +1,31 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/systemd/arcis-webpush.service
+[Unit]
+Description=Arcis Web Push watcher (routine inbox -> self-hosted VAPID pushes)
+After=network.target arcis-bot.service coven-bot.service
+
+[Service]
+Type=simple
+User=coven
+Group=coven
+Environment=ARCIS_BOTD_INBOX=http://127.0.0.1:8130/inbox
+Environment=ARCIS_PUSH_SUBS=/opt/coven/data/webpush/subs.json
+Environment=ARCIS_PUSH_STATE=/opt/coven/data/webpush/seen.json
+Environment=ARCIS_VAPID_ENV=/etc/arcis/secrets/webpush/vapid.env
+Environment=ARCIS_PUSH_PY=/opt/arcis/webpush/venv/bin/python
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /opt/arcis/webpush/watcher.py
+Restart=on-failure
+RestartSec=15
+Nice=10
+MemoryMax=128M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/opt/arcis/webpush /etc/arcis/secrets/webpush
+ReadWritePaths=/opt/coven/data/webpush
+# No IPAddressDeny: pywebpush must make outbound HTTPS to the browser's
+# push service (Mozilla/FCM/etc) for subscribers who opted in from the signed-in UI.
+# The process still binds nothing; it only polls loopback inbox + sends outbound pushes.
+
+[Install]
+WantedBy=multi-user.target

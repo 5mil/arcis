@@ -1,1 +1,193 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/ops/arcis-mirror
+#!/usr/bin/env python3
+"""arcis-mirror (track F #26): local mirror of model weights + llama.cpp builds, with sha256 manifests.
+
+Layout (served to the PC only through the restricted 'arcispc' sftp chroot; no new port):
+  /srv/arcispc/outbox/mirror/
+    models/<file>.gguf, models/whisper/...  hardlinks of /opt/llama/models (no extra disk)
+    llama.cpp/<tag>/<zip>                    Windows release zips pinned in the PC kit manifest (GitHub, sha256-pinned)
+    llama.cpp/src/llama.cpp-<commit>.tar.gz  source of the VPS build (git archive; rebuild without GitHub)
+    llama.cpp/linux/llama-bin-<commit>-x86_64_v3.tar.gz  the VPS's own built binaries
+    tools/...                                optional pinned extras (see EXTRA_TOOLS)
+    MANIFEST.sha256   (sha256sum -c format, relative paths)
+    mirror.json       [{path,size,sha256,source,expected_sha256,verified}]
+Integrity: every file is hashed (cache by inode+size+mtime). Files listed in the kit manifest must match its
+sha256 or they are left OUT of the mirror and reported. Downloads go to .part, are checked, then renamed.
+Usage: arcis-mirror [sync|verify|status] [--no-download]
+"""
+import hashlib, json, os, shutil, subprocess, sys, time, urllib.request, grp
+
+SRC_MODELS = "/opt/llama/models"
+LLAMA_SRC = "/opt/llama/llama.cpp"
+ROOT = "/srv/arcispc"
+OUT = ROOT + "/outbox"
+MIR = OUT + "/mirror"
+STATE = "/var/lib/arcis-ops/mirror"
+KIT_MANIFESTS = ["/etc/arcis-ops/kit-manifest.json", "/home/goji/arcis-pc-kit/manifest/models.json"]
+GH = "https://github.com/ggml-org/llama.cpp/releases/download"
+EXTRA_TOOLS = []   # [{"path": "tools/x.zip", "url": "https://...", "sha256": "...", "size": n}]
+SKIP_SUFFIX = (".part", ".tmp", ".err", ".log", ".BADSHA")
+
+def log(m):
+    print(m, flush=True)
+    try: subprocess.run(["logger", "-t", "arcis-mirror", "--", m], timeout=5)
+    except Exception: pass
+
+def kit_manifest():
+    for p in KIT_MANIFESTS:
+        try:
+            with open(p) as f: return json.load(f), p
+        except Exception: continue
+    return {}, None
+
+def sha256(path, cache):
+    st = os.stat(path)
+    key = f"{st.st_dev}:{st.st_ino}:{st.st_size}:{int(st.st_mtime)}"
+    if cache.get(key): return cache[key]
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(8 << 20)
+            if not b: break
+            h.update(b)
+    cache[key] = h.hexdigest()
+    return cache[key]
+
+def link(src, dst):
+    os.makedirs(os.path.dirname(dst), mode=0o755, exist_ok=True)
+    if os.path.exists(dst) and os.path.samefile(src, dst): return
+    tmp = dst + ".tmp"
+    if os.path.exists(tmp): os.unlink(tmp)
+    os.link(src, tmp); os.replace(tmp, dst)
+
+def download(url, dst, want_sha, size=0):
+    os.makedirs(os.path.dirname(dst), mode=0o755, exist_ok=True)
+    part = dst + ".part"
+    r = subprocess.run(["curl", "-fL", "--retry", "5", "--retry-delay", "10", "-C", "-", "-sS", "-o", part, url], timeout=7200)
+    if r.returncode != 0: raise RuntimeError(f"curl {r.returncode} for {url}")
+    if size and os.path.getsize(part) != size: raise RuntimeError(f"size mismatch {url}")
+    h = hashlib.sha256()
+    with open(part, "rb") as f:
+        for b in iter(lambda: f.read(8 << 20), b""): h.update(b)
+    if h.hexdigest() != want_sha.lower():
+        os.replace(part, dst + ".BADSHA"); raise RuntimeError(f"SHA256 MISMATCH {url}")
+    os.chmod(part, 0o644); os.replace(part, dst)
+
+def git_head():
+    r = subprocess.run(["git", "-c", "safe.directory=*", "-C", LLAMA_SRC, "rev-parse", "--short=7", "HEAD"], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+def sync(download_ok=True):
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    os.makedirs(ROOT, mode=0o755, exist_ok=True); os.chown(ROOT, 0, 0); os.chmod(ROOT, 0o755)
+    os.makedirs(OUT, mode=0o750, exist_ok=True)
+    os.makedirs(MIR, mode=0o755, exist_ok=True)
+    try: gid = grp.getgrnam("arcispc").gr_gid
+    except KeyError: gid = 0
+    os.chown(OUT, 0, gid); os.chmod(OUT, 0o750)
+    cpath = os.path.join(STATE, "shacache.json")
+    try: cache = json.load(open(cpath))
+    except Exception: cache = {}
+    man, man_path = kit_manifest()
+    expected = {m["file"].split("/")[-1]: m for m in man.get("models", []) if m.get("dest") == "llm"}
+    entries, problems = [], []
+    # 1) model weights: hardlinks + hash + check against the kit manifest
+    for dp, dn, fn in os.walk(SRC_MODELS):
+        dn[:] = [d for d in dn if not d.startswith(".")]
+        for n in sorted(fn):
+            if n.endswith(SKIP_SUFFIX) or not (n.endswith(".gguf") or n.endswith(".bin")): continue
+            src = os.path.join(dp, n); rel = "models/" + os.path.relpath(src, SRC_MODELS)
+            digest = sha256(src, cache)
+            exp = expected.get(n, {}).get("sha256")
+            if exp and exp != digest:
+                problems.append(f"{rel}: sha256 {digest[:12]} != kit manifest {exp[:12]}; NOT mirrored")
+                p = os.path.join(MIR, rel)
+                if os.path.exists(p): os.unlink(p)
+                continue
+            link(src, os.path.join(MIR, rel))
+            entries.append({"path": rel, "size": os.path.getsize(src), "sha256": digest, "source": "vps:/opt/llama/models",
+                            "expected_sha256": exp, "verified": bool(exp) and exp == digest})
+            json.dump(cache, open(cpath + ".tmp", "w")); os.replace(cpath + ".tmp", cpath)
+    # 2) llama.cpp Windows release zips pinned in the kit manifest
+    L = man.get("llama_cpp") or {}
+    tag = L.get("tag")
+    if tag:
+        items = []
+        for k in ("cpu", "vulkan", "cuda"):
+            a = L.get(k) or {}
+            if a.get("file"): items.append(a)
+            if (a.get("runtime") or {}).get("file"): items.append(a["runtime"])
+        for a in items:
+            rel = f"llama.cpp/{tag}/{a['file']}"; dst = os.path.join(MIR, rel)
+            if not os.path.exists(dst) or sha256(dst, cache) != a["sha256"]:
+                if not download_ok: problems.append(f"{rel}: missing (download disabled)"); continue
+                try: download(f"{GH}/{tag}/{a['file']}", dst, a["sha256"], a.get("size", 0)); log(f"downloaded {rel}")
+                except Exception as e: problems.append(f"{rel}: {e}"); continue
+            entries.append({"path": rel, "size": os.path.getsize(dst), "sha256": sha256(dst, cache),
+                            "source": f"{GH}/{tag}/{a['file']}", "expected_sha256": a["sha256"], "verified": True})
+    # 3) the VPS llama.cpp build: source archive + built binaries (rebuild/run without GitHub)
+    head = git_head()
+    if head:
+        srel = f"llama.cpp/src/llama.cpp-{head}.tar.gz"; sdst = os.path.join(MIR, srel)
+        if not os.path.exists(sdst):
+            os.makedirs(os.path.dirname(sdst), mode=0o755, exist_ok=True)
+            r = subprocess.run(["git", "-c", "safe.directory=*", "-C", LLAMA_SRC, "archive", "--format=tar.gz",
+                                f"--prefix=llama.cpp-{head}/", "-o", sdst + ".tmp", "HEAD"])
+            if r.returncode == 0: os.chmod(sdst + ".tmp", 0o644); os.replace(sdst + ".tmp", sdst)
+            else: problems.append(f"{srel}: git archive failed")
+        brel = f"llama.cpp/linux/llama-bin-{head}-x86_64.tar.gz"; bdst = os.path.join(MIR, brel)
+        bdir = os.path.join(LLAMA_SRC, "build", "bin")
+        if not os.path.exists(bdst) and os.path.isdir(bdir):
+            os.makedirs(os.path.dirname(bdst), mode=0o755, exist_ok=True)
+            libs = [p for p in ("build/bin",) if os.path.isdir(os.path.join(LLAMA_SRC, p))]
+            r = subprocess.run(["tar", "-C", LLAMA_SRC, "-czf", bdst + ".tmp", "--exclude=*.o", *libs])
+            if r.returncode == 0: os.chmod(bdst + ".tmp", 0o644); os.replace(bdst + ".tmp", bdst)
+        for rel in (srel, brel):
+            p = os.path.join(MIR, rel)
+            if os.path.exists(p):
+                entries.append({"path": rel, "size": os.path.getsize(p), "sha256": sha256(p, cache),
+                                "source": f"vps:{LLAMA_SRC}@{head}", "expected_sha256": None, "verified": False})
+    tools = list(EXTRA_TOOLS) + [{"path": "tools/" + t["file"], "url": t["url"], "sha256": t["sha256"], "size": t.get("size", 0)}
+                                 for t in (man.get("tools") or []) if t.get("file") and t.get("url") and t.get("sha256")]
+    for t in tools:
+        dst = os.path.join(MIR, t["path"])
+        if not os.path.exists(dst) and download_ok:
+            try: download(t["url"], dst, t["sha256"], t.get("size", 0))
+            except Exception as e: problems.append(f"{t['path']}: {e}"); continue
+        if os.path.exists(dst):
+            entries.append({"path": t["path"], "size": os.path.getsize(dst), "sha256": sha256(dst, cache),
+                            "source": t["url"], "expected_sha256": t["sha256"], "verified": True})
+    # 4) drop mirror files that are no longer listed (only regular files we manage)
+    keep = {e["path"] for e in entries}
+    for dp, dn, fn in os.walk(MIR):
+        for n in fn:
+            rel = os.path.relpath(os.path.join(dp, n), MIR)
+            if rel in ("MANIFEST.sha256", "mirror.json") or rel in keep: continue
+            if n.endswith(".BADSHA"): continue
+            os.unlink(os.path.join(dp, n))
+    json.dump(cache, open(cpath + ".tmp", "w")); os.replace(cpath + ".tmp", cpath)
+    entries.sort(key=lambda e: e["path"])
+    with open(os.path.join(MIR, "MANIFEST.sha256.tmp"), "w") as f:
+        for e in entries: f.write(f"{e['sha256']}  {e['path']}\n")
+    meta = {"generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "kit_manifest": man_path,
+            "llama_cpp_tag": tag, "vps_llama_cpp": head, "files": entries, "problems": problems,
+            "total_gb": round(sum(e["size"] for e in entries) / 2**30, 1)}
+    with open(os.path.join(MIR, "mirror.json.tmp"), "w") as f: json.dump(meta, f, indent=1)
+    for n in ("MANIFEST.sha256", "mirror.json"):
+        os.chmod(os.path.join(MIR, n + ".tmp"), 0o644); os.replace(os.path.join(MIR, n + ".tmp"), os.path.join(MIR, n))
+    log(f"mirror synced: {len(entries)} files, {meta['total_gb']} GB, {len(problems)} problems")
+    for p in problems: log("problem: " + p)
+    return 1 if problems else 0
+
+def verify():
+    r = subprocess.run(["sha256sum", "-c", "--quiet", "MANIFEST.sha256"], cwd=MIR)
+    log("verify " + ("OK" if r.returncode == 0 else "FAILED")); return r.returncode
+
+if __name__ == "__main__":
+    if os.geteuid() != 0: sys.exit("run as root")
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "sync"
+    if cmd == "sync": sys.exit(sync("--no-download" not in sys.argv))
+    if cmd == "verify": sys.exit(verify())
+    if cmd == "status":
+        m = json.load(open(os.path.join(MIR, "mirror.json")))
+        print(json.dumps({k: m[k] for k in ("generated_utc", "llama_cpp_tag", "vps_llama_cpp", "total_gb", "problems")}, indent=1)); sys.exit(0)
+    sys.exit("usage: arcis-mirror [sync|verify|status] [--no-download]")

@@ -1,1 +1,9 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/systemd/coven-methods-refresh.service
+[Unit]
+Description=Coven: queue a New-methods catalog refresh (literature scan only)
+After=coven-research.service
+
+[Service]
+Type=oneshot
+User=coven
+Group=coven
+ExecStart=/opt/coven/bin/coven-methods-refresh.sh

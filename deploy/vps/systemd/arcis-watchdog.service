@@ -1,1 +1,13 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/systemd/arcis-watchdog.service
+[Unit]
+Description=Arcis health watchdog (engine, coven-bot, arcis-bot, llama backends; never restarts coven) (track F #29)
+
+[Service]
+Type=oneshot
+ExecStart=/opt/arcis-ops/bin/arcis-watchdog
+TimeoutStartSec=300
+Nice=5
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes
+IPAddressDeny=any
+IPAddressAllow=localhost

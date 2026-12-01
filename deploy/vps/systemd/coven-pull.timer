@@ -1,1 +1,10 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/systemd/coven-pull.timer
+[Unit]
+Description=Coven paper snapshot pull every 15 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

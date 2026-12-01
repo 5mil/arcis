@@ -1,1 +1,11 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/systemd/coven-improve-coder-retry.service
+[Unit]
+Description=Start coven-improve-coder if a confirmed job is still queued (exit-75 retry)
+After=coven-improve-coder.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/coven/bin/coven-improve-coder-retry.sh
+Nice=10
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes

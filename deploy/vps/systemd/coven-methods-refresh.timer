@@ -1,1 +1,10 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/systemd/coven-methods-refresh.timer
+[Unit]
+Description=Weekly refresh of the coven New-methods catalog (DISABLED by default; enable manually if wanted)
+
+[Timer]
+OnCalendar=Mon *-*-* 06:00:00
+Persistent=true
+RandomizedDelaySec=1800
+
+[Install]
+WantedBy=timers.target

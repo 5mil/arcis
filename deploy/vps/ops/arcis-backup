@@ -1,1 +1,131 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/ops/arcis-backup
+#!/bin/bash
+# arcis-backup (track F #32): nightly encrypted backup of VPS data, staged for the PC to pull.
+#   What:   /opt/coven/data (bot.db, improve.db + proposals, research libraries, ...), /var/lib/arcis (hearth),
+#           /opt/coven/handoff. SQLite files are copied with the online backup API (consistent while live).
+#   Never:  /opt/coven/secrets, users.db, .env, keys, the one-shot approve/override/request files.
+#           (--with-secrets is NOT implemented on purpose; ask the admin.)
+#   Crypto: age to the recipients in /etc/arcis-ops/backup-recipients (e.g. the PC's ssh-ed25519 public key)
+#           when that file exists; otherwise AES-256-CBC + PBKDF2 (200k) with /etc/arcis-ops/backup.pass
+#           (root 600, generated on first run; it never leaves the VPS unless the admin copies it).
+#   Out:    /srv/arcispc/outbox/backups/arcis-backup-<UTC>.tar.zst.{age|enc} + .sha256 + LATEST, group arcispc
+#           (read-only sftp for the PC, see the PC kit vps/add-pc-access.sh). Nothing listens; no network.
+#   Keep:   newest 7 daily + newest 4 Sunday bundles (ARCIS_BACKUP_DAILY / ARCIS_BACKUP_WEEKLY).
+# Usage: arcis-backup [run|list|verify <bundle>]
+set -euo pipefail
+umask 077
+OUT="${ARCIS_BACKUP_OUT:-/srv/arcispc/outbox/backups}"
+CONF=/etc/arcis-ops
+PASS="$CONF/backup.pass"
+RCPT="$CONF/backup-recipients"
+DAILY="${ARCIS_BACKUP_DAILY:-7}"
+WEEKLY="${ARCIS_BACKUP_WEEKLY:-4}"
+SOURCES=(/opt/coven/data /var/lib/arcis /opt/coven/handoff)
+# other tracks add data dirs here (one absolute path per line, root-owned file): /etc/arcis-ops/backup-extra-paths
+if [ -f /etc/arcis-ops/backup-extra-paths ] && [ "$(stat -c %U /etc/arcis-ops/backup-extra-paths)" = root ]; then
+  while IFS= read -r p; do
+    case "$p" in /opt/coven/secrets*|/etc/*|/root*|/home/*|"") continue ;; /*) [ -d "$p" ] && SOURCES+=("$p") ;; esac
+  done < /etc/arcis-ops/backup-extra-paths
+fi
+log() { logger -t arcis-backup -- "$*"; echo "arcis-backup: $*" >&2; }
+[ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+
+ensure_dirs() {
+  install -d -m 755 -o root -g root /srv/arcispc            # sshd chroot needs root-owned, not group-writable
+  [ -d /srv/arcispc/outbox ] || install -d -m 750 -o root -g root /srv/arcispc/outbox
+  install -d -m 750 -o root -g root "$OUT"
+  if getent group arcispc >/dev/null; then chgrp arcispc /srv/arcispc/outbox "$OUT"; fi
+  install -d -m 700 -o root -g root "$CONF"
+}
+
+snapshot() {
+  local stage="$1" src rel
+  for src in "${SOURCES[@]}"; do
+    [ -d "$src" ] || continue
+    rel="${src#/}"
+    mkdir -p "$stage/$rel"
+    # plain files: everything except secrets-like names, live sqlite (copied below) and build trees
+    tar -C "$src" -cf - \
+      --exclude='.zig-cache' --exclude='zig-out/bin' \
+      --exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' --exclude='*.db-journal' \
+      --exclude='users.db*' --exclude='.env' --exclude='*.pem' --exclude='*.key' --exclude='id_*' \
+      --exclude='*.secret' --exclude='secrets' --exclude='approve' --exclude='override' \
+      --exclude='request' --exclude='*.tmp' --exclude='*.pid' . | tar -C "$stage/$rel" -xf -
+    # sqlite: consistent online copies
+    while IFS= read -r -d '' db; do
+      case "$(basename "$db")" in users.db) continue ;; esac
+      local dst="$stage/$rel/${db#"$src"/}"
+      mkdir -p "$(dirname "$dst")"
+      python3 - "$db" "$dst" <<'PY'
+import sqlite3, sys
+s = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=30)
+d = sqlite3.connect(sys.argv[2]); s.backup(d); d.close(); s.close()
+PY
+    done < <(find "$src" -name '*.db' -type f -not -path '*/zig-out/*' -print0)
+  done
+  # guard: refuse to ship anything that looks like a credential file
+  if find "$stage" \( -name 'users.db' -o -name '.env' -o -name '*.pem' -o -name '*.key' -o -name 'id_*' \
+       -o -name 'approve' -o -name 'override' -o -name 'secrets' \) | grep -q .; then
+    log "refused: staged tree contains a forbidden name"; exit 4
+  fi
+  ( cd "$stage" && find . -type f -print0 | sort -z | xargs -0 sha256sum ) > "$stage/MANIFEST.sha256"
+  printf '{"created_utc":"%s","host":"%s","sources":["%s"],"files":%s}\n' "$(date -u +%FT%TZ)" "$(hostname -s)" \
+    "$(IFS='","'; echo "${SOURCES[*]}")" "$(wc -l < "$stage/MANIFEST.sha256")" > "$stage/BACKUP.json"
+}
+
+encrypt() {
+  local in="$1" base="$2"
+  if [ -s "$RCPT" ] && command -v age >/dev/null; then
+    age -R "$RCPT" -o "$base.age" "$in"; printf '%s' "$base.age"
+  else
+    if [ ! -s "$PASS" ]; then openssl rand -base64 48 | tr -d '\n' > "$PASS"; chmod 600 "$PASS"; log "generated $PASS (root 600)"; fi
+    openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass "file:$PASS" -in "$in" -out "$base.enc"; printf '%s' "$base.enc"
+  fi
+}
+
+prune() {
+  local -a all keep=() ; local f d n=0 w=0
+  mapfile -t all < <(ls -1 "$OUT" 2>/dev/null | grep -E '^arcis-backup-[0-9]{8}T[0-9]{6}Z\.tar\.zst\.(age|enc)$' | sort -r)
+  for f in "${all[@]}"; do
+    d="${f#arcis-backup-}"; d="${d:0:8}"
+    if [ "$n" -lt "$DAILY" ]; then keep+=("$f"); n=$((n+1)); continue; fi
+    if [ "$(date -u -d "$d" +%u)" = 7 ] && [ "$w" -lt "$WEEKLY" ]; then keep+=("$f"); w=$((w+1)); continue; fi
+    rm -f "$OUT/$f" "$OUT/$f.sha256"; log "pruned $f"
+  done
+}
+
+run() {
+  ensure_dirs
+  local ts tarf bundle
+  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  tmp="$(mktemp -d /var/tmp/arcis-backup.XXXXXX)"; trap 'rm -rf "${tmp:-}"' EXIT
+  snapshot "$tmp/tree"
+  tarf="$tmp/arcis-backup-$ts.tar.zst"
+  tar -C "$tmp/tree" -cf - . | zstd -q -10 -T2 -o "$tarf"
+  bundle="$(encrypt "$tarf" "$tmp/arcis-backup-$ts.tar.zst")"
+  ( cd "$tmp" && sha256sum "$(basename "$bundle")" ) > "$bundle.sha256"
+  local grp=root; getent group arcispc >/dev/null && grp=arcispc
+  install -m 640 -o root -g "$grp" "$bundle" "$bundle.sha256" "$OUT/"
+  printf '%s\n' "$(basename "$bundle")" > "$tmp/LATEST"; install -m 640 -o root -g "$grp" "$tmp/LATEST" "$OUT/LATEST"
+  prune
+  log "staged $(basename "$bundle") ($(du -h "$OUT/$(basename "$bundle")" | cut -f1)) in $OUT"
+}
+
+verify() {
+  # decrypt (VPS-side, passfile mode only) and check the inner manifest; age bundles need the PC key
+  local b="$1"; tmp="$(mktemp -d /var/tmp/arcis-verify.XXXXXX)"; trap 'rm -rf "${tmp:-}"' EXIT
+  ( cd "$(dirname "$b")" && sha256sum -c --quiet "$(basename "$b").sha256" ) || { log "verify: outer sha256 FAILED"; exit 2; }
+  case "$b" in
+    *.enc) openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass "file:$PASS" -in "$b" | zstd -dq | tar -C "$tmp" -xf - ;;
+    *.age) echo "age bundle: outer sha256 OK; decrypt on the PC (age -d -i <pc key>)"; return 0 ;;
+  esac
+  [ "${2:-}" = "--list" ] && ( cd "$tmp" && find . -type f | sort )
+  ( cd "$tmp" && grep -v ' ./MANIFEST.sha256$' MANIFEST.sha256 | sha256sum -c --quiet ) && echo "verify OK: $(wc -l < "$tmp/MANIFEST.sha256") files"
+}
+
+tmp=""
+case "${1:-run}" in
+  run) run ;;
+  list) ls -l "$OUT" ;;
+  verify) verify "${2:?bundle path}" "${3:-}" ;;
+  *) echo "usage: $0 [run|list|verify <bundle>]" >&2; exit 2 ;;
+esac

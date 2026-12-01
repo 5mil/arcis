@@ -1,1 +1,56 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/systemd/arcis-tools.service
+# Track C (items 12-17): Arcis tool gateway. 127.0.0.1:8145 only.
+# Read-only tools (web search via local SearXNG, SSRF-guarded page reader, paper desk, status,
+# redacted log summaries, KB lookup), multi-step task runner, on-demand local vision model,
+# CPU image generation, and a Zig patch drafter that can only submit DRAFT proposals after a
+# single-use 5-minute admin confirm. No wallet/signing/order/key/live-trading/shell tools.
+[Unit]
+Description=Arcis tools gateway (127.0.0.1:8145; read-only tools, local vision, image gen, proposal-only drafter)
+After=network-online.target arcis-engine.service arcis-searxng.service
+Wants=arcis-searxng.service
+
+[Service]
+Type=simple
+User=arcis-tools
+Group=arcis-tools
+# journal: read-only log summaries (allowlisted units, redacted). coven-rpc: worker token, used ONLY to submit
+# confirmed draft proposals (kind nightly_analysis, never applied).
+SupplementaryGroups=systemd-journal coven-rpc
+LoadCredential=admin-key:/etc/arcis-tools/admin.key
+Environment=ARCIS_TOOLS_PORT=8145
+Environment=ARCIS_ENGINE=http://127.0.0.1:8080
+Environment=ARCIS_MODEL=qwen3-4b-instruct
+Environment=ARCIS_SEARXNG=http://127.0.0.1:8141
+Environment=ARCIS_TOOLS_STATE=/var/lib/arcis-tools
+Environment=ARCIS_SD_CLI=/opt/llama/sdcpp/bin/sd-cli
+Environment=ARCIS_SD_PRESETS=/opt/arcis-tools/sd-presets.json
+Environment=PYTHONUNBUFFERED=1
+WorkingDirectory=/var/lib/arcis-tools
+ExecStart=/opt/arcis-tools/venv/bin/python /opt/arcis-tools/arcis_tools.py
+Restart=always
+RestartSec=3
+UMask=0077
+Nice=5
+CPUWeight=50
+# includes the on-demand vision llama-server (~5.3 GB) or one sd-cli job (~4-9 GB)
+MemoryHigh=10G
+MemoryMax=12G
+TasksMax=256
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/arcis-tools
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+# page reader fetches public sites only (also enforced in code); never private/link-local ranges
+IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 EXAMPLE_IP/16 EXAMPLE_IP/10 fc00::/7 fe80::/10
+
+[Install]
+WantedBy=multi-user.target

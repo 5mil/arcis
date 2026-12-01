@@ -1,1 +1,32 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/systemd/arcis-discord-bridge.service
+[Unit]
+Description=Arcis Bot Discord bridge (DISABLED by default; members chat only; needs a user-provided bot token)
+After=network-online.target arcis-bot.service
+Documentation=file:///opt/coven/handoff/HANDOFF.md
+
+[Service]
+Type=simple
+User=arcis-bridge
+Group=arcis-apps
+Environment=ARCIS_DISCORD_ENABLED=0
+Environment=ARCIS_DISCORD_TOKEN_FILE=/etc/arcis/secrets/discord-bridge/token
+Environment=ARCIS_DISCORD_LINKS=/opt/coven/data/discord-bridge/links.json
+Environment=ARCIS_BOTD=http://127.0.0.1:8130
+Environment=PYTHONUNBUFFERED=1
+# The process exits 0 when disabled or when no token is present, so we do not auto-restart in that case.
+ExecStart=/opt/arcis/discord-bridge/venv/bin/python /opt/arcis/discord-bridge/bridge.py
+Restart=no
+MemoryMax=256M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/opt/arcis/discord-bridge
+ReadWritePaths=/opt/coven/data/discord-bridge
+# Outbound HTTPS to Discord is required when (and only when) the admin enables this unit
+# and provides a token. No inbound listen port is opened.
+
+# Do not enable this unit until the owner drops a token and sets ARCIS_DISCORD_ENABLED=1
+# in a drop-in. This file stays disabled on purpose.
+
+[Install]
+WantedBy=multi-user.target

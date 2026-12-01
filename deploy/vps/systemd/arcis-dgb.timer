@@ -1,1 +1,10 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/systemd/arcis-dgb.timer
+[Unit]
+Description=Run Arcis DGB desk every 2 hours
+
+[Timer]
+OnCalendar=*-*-* 00/2:00:00
+Persistent=true
+Unit=arcis-dgb.service
+
+[Install]
+WantedBy=timers.target

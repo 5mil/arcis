@@ -1,1 +1,14 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/systemd/arcis-backup.service
+[Unit]
+Description=Arcis nightly encrypted backup (coven data, improve.db, hearth) staged for the PC to pull (track F #32)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/arcis-ops/bin/arcis-backup run
+Nice=15
+IOSchedulingClass=idle
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes
+IPAddressDeny=any
+MemoryMax=1G

@@ -1,1 +1,10 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/systemd/arcis-ops-feeds.timer
+[Unit]
+Description=Refresh Arcis ops feeds every 15 minutes (handoff-ops)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=15min
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

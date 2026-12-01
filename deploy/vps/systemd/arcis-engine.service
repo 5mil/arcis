@@ -1,1 +1,30 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/systemd/arcis-engine.service
+[Unit]
+Description=Arcis engine (visio tier, loopback only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=goji
+Group=goji
+WorkingDirectory=/opt/arcis/engine
+Environment=MELOS_PERFORMERS_FILE=/opt/arcis/engine/secrets/performers.hashes
+Environment=MELOS_PERFORMERS_INITIAL=/opt/arcis/engine/secrets/performers-initial.txt
+ExecStart=/opt/arcis/engine/bin/arcis --tier visio --port 8080
+Restart=always
+RestartSec=3
+Nice=5
+UMask=0077
+MemoryHigh=6G
+MemoryMax=8G
+TasksMax=512
+LimitNOFILE=65536
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only
+StandardOutput=append:/opt/arcis/engine/run/engine.log
+StandardError=append:/opt/arcis/engine/run/engine.log
+
+[Install]
+WantedBy=multi-user.target

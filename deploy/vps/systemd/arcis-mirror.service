@@ -1,1 +1,13 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/systemd/arcis-mirror.service
+[Unit]
+Description=Arcis model + llama.cpp mirror with sha256 manifests, served via the restricted PC outbox (track F #26)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/arcis-ops/bin/arcis-mirror sync
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=6h
+PrivateTmp=yes
+NoNewPrivileges=yes
+MemoryMax=1G

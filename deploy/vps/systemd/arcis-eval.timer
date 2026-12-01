@@ -1,1 +1,9 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/systemd/arcis-eval.timer
+[Unit]
+Description=Nightly proposal eval scoring (04:45 America/New_York, after coven-improve 03:30)
+
+[Timer]
+OnCalendar=*-*-* 04:45:00 America/New_York
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,1 +1,31 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/systemd/llama@.service
+# /etc/systemd/system/llama@.service  — one llama-server per instance, loopback only.
+# Instance config: /etc/llama/<instance>.env (MODEL, PORT, CTX, THREADS, EXTRA)
+# Per-instance memory cap: /etc/systemd/system/llama@<instance>.service.d/memory.conf
+# Start: sudo systemctl start llama@<instance>   (not enabled at boot unless explicitly enabled)
+[Unit]
+Description=llama-server %i (127.0.0.1 only)
+After=network.target arcis-engine.service
+
+[Service]
+Type=simple
+User=goji
+Group=goji
+EnvironmentFile=/etc/llama/%i.env
+Environment=THREADS=6 CTX=8192 EXTRA=
+ExecStart=/opt/llama/llama.cpp/build/bin/llama-server -m /opt/llama/models/${MODEL} --host 127.0.0.1 --port ${PORT} -t ${THREADS} -c ${CTX} --alias %i $EXTRA
+Restart=on-failure
+RestartSec=15
+Nice=5
+CPUWeight=50
+MemoryMax=12G
+MemorySwapMax=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/opt/llama
+IPAddressAllow=localhost
+IPAddressDeny=any
+
+[Install]
+WantedBy=multi-user.target

@@ -1,1 +1,22 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/systemd/arcis-ops-feeds.service
+[Unit]
+Description=Arcis ops feeds (handoff-ops): read-only status snapshots for Arcis Bot routines -> /var/lib/arcis/feeds
+After=arcis-bot.service
+
+[Service]
+Type=oneshot
+Environment=TZ=America/New_York
+ExecStart=/usr/bin/python3 /opt/arcis-ops/bin/arcis-ops-feeds
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=15min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/arcis/feeds
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=localhost

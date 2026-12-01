@@ -1,1 +1,24 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/systemd/whisper-server.service
+[Unit]
+Description=whisper.cpp server (127.0.0.1:8120, base.en; Arcis bot voice input)
+After=network.target
+
+[Service]
+Type=simple
+User=goji
+Group=goji
+ExecStart=/opt/llama/whisper.cpp/build/bin/whisper-server -m /opt/llama/models/whisper/ggml-base.en.bin --host 127.0.0.1 --port 8120 -t 4
+Restart=on-failure
+RestartSec=15
+Nice=10
+CPUWeight=20
+MemoryMax=2G
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/opt/llama
+IPAddressAllow=localhost
+IPAddressDeny=any
+
+[Install]
+WantedBy=multi-user.target

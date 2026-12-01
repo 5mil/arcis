@@ -1,1 +1,212 @@
-$file:/workspace/gh-arcis-pkg/deploy/vps/ops/arcis-improve-alert
+#!/usr/bin/env python3
+"""arcis-improve-alert — make improve-loop failures impossible to miss (Nov 30 2026).
+
+Root oneshot every 5 min (arcis-improve-alert.timer). Read-only: it never applies, restarts or kills
+anything. Alerts go to the hearth inbox (/var/lib/arcis/inbox, kind "alert"; the Discord bridge
+forwards new inbox items to the owner's DM) and journald (-t arcis-improve-alert).
+Alerts on:
+  * a coven-promote line that says refused / failed / rolling back (Approve & apply did not install)
+  * coven-improve-coder.service in failed state
+  * a new coder proposal that finished without a passing patch (error or tests_passed false)
+  * a new coder proposal that is READY (tests passed) - GOJ-24 auto-advance cards included
+  * a sandbox listener in 8171-8179 / 8193-8199 owned by coven-improve that outlives two checks (leaked sandbox)
+  * coven-improve-coder.path or other failed coven/arcis/llama/whisper units
+  * stale nightly backup (>36h) or hearth snapshot (>8h)
+State: /var/lib/arcis-ops/improve-alert.json.  --test: write to /run/arcis-improve-alert-test instead.
+"""
+import glob, json, os, pwd, re, subprocess, sys, time
+
+TEST = "--test" in sys.argv
+STATE = "/run/arcis-improve-alert-test/state.json" if TEST else "/var/lib/arcis-ops/improve-alert.json"
+INBOX = "/run/arcis-improve-alert-test/inbox" if TEST else "/var/lib/arcis/inbox"
+PROPOSALS = "/opt/coven/data/improve/proposals"
+BAD = re.compile(r"refused|failed|rolling back|rolled back", re.I)
+SANDBOX_PORTS = set(range(8171, 8180)) | set(range(8193, 8200))  # gpt-oss-20b uses 8181
+
+
+def sh(*a, t=20):
+    try:
+        return subprocess.run(a, capture_output=True, text=True, timeout=t).stdout
+    except Exception:
+        return ""
+
+
+def log(m):
+    subprocess.run(["logger", "-t", "arcis-improve-alert", "--", m], check=False)
+    print(m)
+
+
+def alert(text):
+    log("ALERT " + text)
+    try:
+        os.makedirs(INBOX, exist_ok=True) if TEST else None
+        if not os.path.isdir(INBOX):
+            return
+        ms = int(time.time() * 1000)
+        p = os.path.join(INBOX, f"{ms}-improve-alert.json")
+        body = json.dumps({"t": ms, "routine": "improve-alert", "kind": "alert", "text": text[:2000],
+                           "token": None, "expires": 0})
+        fd = os.open(p + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(body)
+        if not TEST:
+            u = pwd.getpwnam("arcis-bot")
+            os.chown(p + ".tmp", u.pw_uid, u.pw_gid)
+        os.replace(p + ".tmp", p)
+    except Exception as e:
+        log(f"inbox write failed: {e.__class__.__name__}")
+
+
+def _auto_jobs():
+    try:
+        st = json.load(open("/opt/coven/data/improve/auto-advance.json"))
+        return {p.get("job_id") for p in st.get("picks", [])}
+    except Exception:
+        return set()
+
+
+def main():
+    try:
+        st = json.load(open(STATE))
+    except Exception:
+        st = {}
+    first = not st
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+
+    # 1) promote refusals / failures since the last journal cursor
+    args = ["journalctl", "-t", "coven-promote", "-o", "json", "--no-pager"]
+    args += ["--after-cursor", st["cursor"]] if st.get("cursor") else ["--since", "-14d" if TEST else "-10min"]
+    bad = []
+    for line in sh(*args).splitlines():
+        try:
+            j = json.loads(line)
+        except ValueError:
+            continue
+        st["cursor"] = j.get("__CURSOR", st.get("cursor"))
+        msg = str(j.get("MESSAGE", ""))
+        if BAD.search(msg) and "guard: override ignored" not in msg:
+            bad.append(msg)
+    if bad:
+        alert("Approve & apply did NOT install: " + " | ".join(m[:300] for m in bad[-3:])
+              + ". Details: coven Admin → Improve shows the reason; nothing was changed unless it says rolled back.")
+
+    # 2) coder unit failed (once per failure)
+    sh_out = sh("systemctl", "show", "coven-improve-coder.service", "-p", "ActiveState", "-p", "Result",
+                "-p", "InactiveEnterTimestampMonotonic")
+    kv = dict(l.split("=", 1) for l in sh_out.splitlines() if "=" in l)
+    if kv.get("ActiveState") == "failed":
+        mark = kv.get("InactiveEnterTimestampMonotonic", "")
+        if st.get("coder_failed_mark") != mark:
+            st["coder_failed_mark"] = mark
+            alert(f"coven-improve-coder.service failed ({kv.get('Result')}). The coder worker crashed (not a model "
+                  "patch problem); see journalctl -u coven-improve-coder. Confirmed jobs wait until it is fixed.")
+
+    # 3) new coder proposals without a passing patch
+    seen = st.get("prop_mtime", 0 if not first else time.time())
+    newest = seen
+    for f in glob.glob(os.path.join(PROPOSALS, "*.json")):
+        m = os.path.getmtime(f)
+        if m <= seen:
+            continue
+        newest = max(newest, m)
+        try:
+            d = json.load(open(f))
+        except Exception:
+            continue
+        if d.get("kind") == "coder" and (d.get("error") or not d.get("tests_passed")):
+            alert(f"Coder job {d.get('id')} finished without a passing patch: "
+                  f"{str(d.get('error') or 'sandbox tests failed')[:300]}. Revise the ask or dismiss the card.")
+        elif d.get("kind") == "coder" and d.get("tests_passed") and d.get("commit_sha"):
+            # GOJ-24: a new tested card is waiting (auto-advance or a manual ask). Nothing is installed until Approve & apply.
+            auto = " (auto-advance)" if str(d.get("job_id") or "") in _auto_jobs() else ""
+            alert(f"New improvement ready for review{auto}: {str(d.get('title') or d.get('id'))[:200]} "
+                  f"(target {d.get('target')}, commit {str(d.get('commit_sha'))[:12]}, sandbox tests passed). "
+                  "Open coven Admin → Improve → Proposals to Approve & apply or Dismiss. Nothing was installed.")
+    st["prop_mtime"] = newest
+
+    # 4) leaked sandbox listeners
+    now_l = []
+    for l in sh("ss", "-Hltnp").splitlines():
+        m = re.search(r"127\.0\.0\.1:(\d+)\s", l)
+        if m and int(m.group(1)) in SANDBOX_PORTS:
+            pid = re.search(r"pid=(\d+)", l)
+            try:  # only sandboxes (user coven-improve) count; never llama or other services
+                if not pid or pwd.getpwuid(os.stat(f"/proc/{pid.group(1)}").st_uid).pw_name != "coven-improve":
+                    continue
+            except (OSError, KeyError):
+                continue
+            now_l.append(f"{m.group(1)}:{pid.group(1) if pid else '?'}")
+    promote_running = bool(sh("pgrep", "-f", "coven-promote.sh").strip())
+    coder_active = "ActiveState=activ" in sh("systemctl", "show", "coven-improve-coder.service", "-p", "ActiveState")
+    persist = [x for x in now_l if x in st.get("listeners", [])]
+    if persist and not promote_running and not coder_active:
+        key = ",".join(sorted(persist))
+        if st.get("leak_key") != key:
+            st["leak_key"] = key
+            alert("Sandbox port still held after two checks (port:pid) " + key + ". Applies will use the next free port; "
+                  "if all are held, Approve & apply refuses with this list. Promote reaps its own stale sandboxes.")
+    st["listeners"] = now_l
+
+    # 5) GOJ-24: coven-bot (user coven) must be able to read the improve repo (panel "Worktree HEAD").
+    r = subprocess.run(["runuser", "-u", "coven", "--", "git", "-C", "/var/lib/coven-improve/coven", "log", "-1", "--format=%h"],
+                       capture_output=True, text=True, timeout=20, cwd="/")
+    err = "" if r.returncode == 0 else (r.stderr or r.stdout).strip()[:200]
+    if err and st.get("repo_read_err") != err:
+        alert("Improve panel cannot read the coven-improve repo as user coven: " + err + ". Fix: as coven-improve, "
+              "chmod o+r the file(s) under /var/lib/coven-improve/coven/.git and keep core.sharedRepository=0664 (HANDOFF GOJ-24).")
+    st["repo_read_err"] = err
+
+
+    # 6) coder.path / other failed coven-family units (once per ActiveEnter/Inactive mark)
+    failed_out = sh("systemctl", "list-units", "--failed", "--plain", "--no-legend", "--no-pager")
+    failed = []
+    for line in failed_out.splitlines():
+        name = line.split()[0] if line.split() else ""
+        if name.startswith(("coven", "arcis-", "llama@", "whisper-")):
+            failed.append(name)
+    key = ",".join(sorted(failed))
+    if key and st.get("failed_units") != key:
+        st["failed_units"] = key
+        alert("Failed systemd units: " + key + ". The improve coder will not start on new jobs if "
+              "coven-improve-coder.path is listed. See systemctl status <unit>. Nothing was applied.")
+    if not key:
+        st["failed_units"] = ""
+
+    # 7) stale nightly backup / hearth snapshot
+    def _newest_age_h(pattern):
+        paths = [p for p in glob.glob(pattern) if os.path.isfile(p)]
+        if not paths:
+            return None
+        return (time.time() - max(os.path.getmtime(p) for p in paths)) / 3600
+    bage = _newest_age_h("/srv/arcispc/outbox/backups/arcis-backup-*.tar.zst.enc")
+    if bage is None:
+        bage = _newest_age_h("/srv/arcispc/outbox/backups/arcis-backup-*.tar.zst.age")
+    if bage is None and st.get("backup_alert") != "missing":
+        st["backup_alert"] = "missing"
+        alert("No nightly encrypted backup bundle in /srv/arcispc/outbox/backups. "
+              "Check journalctl -u arcis-backup and /etc/arcis-ops/backup.pass (root 600).")
+    elif bage is not None and bage > 36 and st.get("backup_alert") != "stale":
+        st["backup_alert"] = "stale"
+        alert(f"Nightly encrypted backup is {bage:.0f} h old (threshold 36 h). "
+              "Check journalctl -u arcis-backup. The PC pull outbox may also be stale.")
+    elif bage is not None and bage <= 36:
+        st["backup_alert"] = "ok"
+    hage = _newest_age_h("/var/backups/arcis-hearth/*.arcis-hearth")
+    if hage is None and st.get("hearth_alert") != "missing":
+        st["hearth_alert"] = "missing"
+        alert("No hearth snapshots in /var/backups/arcis-hearth. Check journalctl -u arcis-hearth-snapshot.")
+    elif hage is not None and hage > 8 and st.get("hearth_alert") != "stale":
+        st["hearth_alert"] = "stale"
+        alert(f"Hearth snapshot is {hage:.1f} h old (threshold 8 h). Check journalctl -u arcis-hearth-snapshot.")
+    elif hage is not None and hage <= 8:
+        st["hearth_alert"] = "ok"
+
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, STATE)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
