@@ -1,0 +1,56 @@
+{
+ "_note": "sha256 = Hugging Face LFS oid (same value the VPS verified on 2026-11-18 for files it holds). size in bytes. set: core = required, plus = recommended bigger chat model, max = optional, house = arcis.exe designed files (pre-stage so it never pulls at startup), photo = only if you will add sd-cli.",
+ "models": [
+    {"id":"qwen3-4b-instruct","set":"core","kind":"chat","dest":"llm","file":"Qwen3-4B-Instruct-2507-Q4_K_M.gguf","repo":"unsloth/Qwen3-4B-Instruct-2507-GGUF","size":2497281120,"sha256":"3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597","vps":true,"ram_gb":6},
+    {"id":"qwen3-embedding-0.6b","set":"core","kind":"embed","dest":"llm","file":"Qwen3-Embedding-0.6B-Q8_0.gguf","repo":"Qwen/Qwen3-Embedding-0.6B-GGUF","size":639150592,"sha256":"06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439","vps":true,"ram_gb":2},
+    {"id":"gpt-oss-20b","set":"plus","kind":"chat","dest":"llm","file":"gpt-oss-20b-MXFP4.gguf","repo":"ggml-org/gpt-oss-20b-GGUF","size":12109566624,"sha256":"27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901","vps":true,"ram_gb":16},
+    {"id":"qwen3-30b-a3b-instruct","set":"max","kind":"chat","dest":"llm","file":"Qwen3-30B-A3B-Instruct-2507-UD-Q4_K_XL.gguf","repo":"unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF","size":17690497440,"sha256":"535f831bf3034a7fcfdcc8f0277a57cbad3a36c650c6068bf1d0894f25fb4383","vps":true,"ram_gb":21},
+    {"id":"qwen3.5-9b","set":"max","kind":"chat","dest":"llm","file":"Qwen3.5-9B-Q4_K_M.gguf","repo":"unsloth/Qwen3.5-9B-GGUF","size":5680522464,"sha256":"03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8","vps":true,"ram_gb":9},
+    {"id":"r1-1.5b-q4","set":"house","kind":"chat","dest":"house","file":"gguf/DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf","repo":"bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF","size":1117320800,"sha256":"1741e5b2d062b07acf048bf0d2c514dadf2a48f94e2b4aa0cfe069af3838ee2f","vps":false,"ram_gb":3},
+    {"id":"llama32-1b-q4","set":"house","kind":"chat","dest":"house","file":"gguf/Llama-3.2-1B-Instruct-Q4_K_M.gguf","repo":"bartowski/Llama-3.2-1B-Instruct-GGUF","size":807694464,"sha256":"6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83","vps":false,"ram_gb":2},
+    {"id":"flux2-klein-4b-q4","set":"photo","kind":"photo","dest":"house","file":"photo/flux-2-klein-4b-Q4_K_M.gguf","repo":"unsloth/FLUX.2-klein-4B-GGUF","size":2604311104,"sha256":"0b25d143c8469b342bc5af3bce92b783bf6b0636d285f7b2f75e38af63af9a15","vps":false,"ram_gb":8},
+    {"id":"flux2-vae","set":"photo","kind":"photo","dest":"house","file":"photo/flux2-vae.safetensors","repo":"Comfy-Org/Flux-2-Klein-4B","repo_path":"split_files/vae/flux2-vae.safetensors","size":336211292,"sha256":"868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3","vps":false,"ram_gb":1},
+    {"id":"qwen3-4b-q4","set":"photo","kind":"photo","dest":"house","file":"photo/Qwen3-4B-Q4_K_M.gguf","repo":"unsloth/Qwen3-4B-GGUF","size":2497281312,"sha256":"f6f851777709861056efcdad3af01da38b31223a3ba26e61a4f8bf3a2195813a","vps":false,"ram_gb":4}
+  ],
+ "llama_cpp": {
+  "tag": "b12676",
+  "cpu": {
+   "file": "llama-b12676-bin-win-cpu-x64.zip",
+   "size": 25216675,
+   "sha256": "fdf78a3924fe92ccfb24af58544a6dccbc1feeb0587e77fca9ec3bef6737086c"
+  },
+  "vulkan": {
+   "file": "llama-b12676-bin-win-vulkan-x64.zip",
+   "size": 39065358,
+   "sha256": "4a0732dd3b68ea1d7346fde885253a315c0c5eb7279da897d936892e0f709108"
+  },
+  "cuda": {
+   "file": "llama-b12676-bin-win-cuda-12.4-x64.zip",
+   "size": 358327112,
+   "sha256": "1d5692d90213a39aa01ef7da8d2c662ee815e0c6e4ad63b6f56473cc5b8ddb84",
+   "runtime": {
+    "file": "cudart-llama-bin-win-cuda-12.4-x64.zip",
+    "size": 391443627,
+    "sha256": "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6"
+   }
+  }
+ },
+ "tools": [
+  {
+   "id": "age",
+   "file": "age-v1.2.1-windows-amd64.zip",
+   "url": "https://github.com/FiloSottile/age/releases/download/v1.2.1/age-v1.2.1-windows-amd64.zip",
+   "size": 5526045,
+   "sha256": "46db0db71f146061f7c8fffa912cb806aef1bc8450e27a3abc1744f0591b89fb",
+   "why": "decrypt nightly VPS backups encrypted to this PC's ssh key (85-pull-backups.ps1)"
+  }
+ ],
+ "mirror": {
+  "_note": "track F: the VPS mirrors every file here under the restricted sftp outbox (arcispc@VPS:mirror/...). Scripts try it first (-Source auto) and fall back to Hugging Face / GitHub; sha256 is checked either way.",
+  "user": "arcispc",
+  "models": "mirror/models",
+  "llama_cpp": "mirror/llama.cpp",
+  "tools": "mirror/tools",
+  "backups": "backups"
+ }
+}

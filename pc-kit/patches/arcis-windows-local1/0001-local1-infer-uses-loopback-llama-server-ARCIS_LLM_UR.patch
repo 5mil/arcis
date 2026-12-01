@@ -1,0 +1,283 @@
+From 9dee0993cfde2b2b317759652962b895af1df079 Mon Sep 17 00:00:00 2001
+From: Goji <goji@localhost>
+Date: Tue, 24 Nov 2026 10:00:48 -0500
+Subject: [PATCH 1/2] local1: /infer uses loopback llama-server (ARCIS_LLM_URL)
+ then VPS tunnel (ARCIS_LLM_FALLBACK) then embedded; ARCIS_NO_PULL=1; /health
+ llm status (ITEM-2)
+
+---
+ internal/host/host.go     |   6 +-
+ internal/host/llm.go      | 146 ++++++++++++++++++++++++++++++++++++++
+ internal/host/llm_test.go |  68 ++++++++++++++++++
+ internal/host/pull.go     |   3 +
+ 4 files changed, 222 insertions(+), 1 deletion(-)
+ create mode 100644 internal/host/llm.go
+ create mode 100644 internal/host/llm_test.go
+
+diff --git a/internal/host/host.go b/internal/host/host.go
+index 1367ea8..20dcfc1 100644
+--- a/internal/host/host.go
++++ b/internal/host/host.go
+@@ -132,7 +132,7 @@ func (h *Host) route(w http.ResponseWriter, r *http.Request) {
+ 				break
+ 			}
+ 		}
+-		writeJSON(w, 200, map[string]any{"status": "ok", "model_loaded": loaded, "models": len(models), "light_weights": true, "mode": "embedded", "tier": h.tier, "platform": "arcis.exe"})
++		writeJSON(w, 200, map[string]any{"status": "ok", "model_loaded": loaded, "models": len(models), "light_weights": true, "mode": "embedded", "tier": h.tier, "platform": "arcis.exe", "llm": LLMStatus()})
+ 		return
+ 	}
+ 	body := map[string]any{}
+@@ -147,6 +147,10 @@ func (h *Host) route(w http.ResponseWriter, r *http.Request) {
+ 			writeJSON(w, 400, map[string]string{"error": "missing prompt"})
+ 			return
+ 		}
++		if text, mode, base, ok := h.llmReply(prompt); ok {
++			writeJSON(w, 200, map[string]string{"result": text, "mode": mode, "model": llmModel(), "endpoint": base})
++			return
++		}
+ 		writeJSON(w, 200, map[string]string{"result": h.reply(prompt), "mode": "embedded", "model": DefaultModel().ID})
+ 	case path == "/rag" && r.Method == http.MethodPost:
+ 		q, _ := body["query"].(string)
+diff --git a/internal/host/llm.go b/internal/host/llm.go
+new file mode 100644
+index 0000000..8985c7e
+--- /dev/null
++++ b/internal/host/llm.go
+@@ -0,0 +1,146 @@
++package host
++
++// Local-first LLM sidecar for /infer (ROADMAP ITEM-2, local build "v0.7.0+local1").
++//
++// Order, first that answers wins:
++//   1. ARCIS_LLM_URL       default http://127.0.0.1:8096  (llama-server on this PC)
++//   2. ARCIS_LLM_FALLBACK  e.g.    http://127.0.0.1:18080 (VPS Arcis engine /v1 via SSH tunnel)
++//   3. embedded library stitcher (always available, unchanged)
++// Only loopback base URLs are accepted, so chat never goes to a third-party host.
++// ARCIS_LLM_URL=off disables the sidecar. ARCIS_NO_PULL=1 stops the startup HF pull.
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"os"
++	"strings"
++	"time"
++)
++
++var llmClient = &http.Client{Timeout: 180 * time.Second}
++var llmProbe = &http.Client{Timeout: 2 * time.Second}
++
++func isLoopbackBase(raw string) bool {
++	u, err := url.Parse(raw)
++	if err != nil || u.Scheme != "http" {
++		return false
++	}
++	h := u.Hostname()
++	return h == "127.0.0.1" || h == "localhost" || h == "::1"
++}
++
++func llmEndpoints() []string {
++	primary := os.Getenv("ARCIS_LLM_URL")
++	if primary == "" {
++		primary = "http://127.0.0.1:8096"
++	}
++	var out []string
++	if strings.ToLower(primary) != "off" && isLoopbackBase(primary) {
++		out = append(out, strings.TrimRight(primary, "/"))
++	}
++	if fb := os.Getenv("ARCIS_LLM_FALLBACK"); fb != "" && isLoopbackBase(fb) {
++		out = append(out, strings.TrimRight(fb, "/"))
++	}
++	return out
++}
++
++func llmModel() string {
++	if m := os.Getenv("ARCIS_LLM_MODEL"); m != "" {
++		return m
++	}
++	return "qwen3-4b-instruct"
++}
++
++func llmUp(base string) bool {
++	res, err := llmProbe.Get(base + "/health")
++	if err != nil {
++		return false
++	}
++	res.Body.Close()
++	return res.StatusCode == 200
++}
++
++// LLMStatus reports each endpoint and whether it answers /health.
++func LLMStatus() []map[string]any {
++	out := []map[string]any{}
++	for i, b := range llmEndpoints() {
++		role := "local"
++		if i > 0 {
++			role = "fallback"
++		}
++		out = append(out, map[string]any{"url": b, "role": role, "up": llmUp(b)})
++	}
++	return out
++}
++
++func chatOnce(base, model, system, prompt string) (string, error) {
++	body, _ := json.Marshal(map[string]any{
++		"model":      model,
++		"stream":     false,
++		"max_tokens": 768,
++		"messages": []map[string]string{
++			{"role": "system", "content": system},
++			{"role": "user", "content": prompt},
++		},
++	})
++	res, err := llmClient.Post(base+"/v1/chat/completions", "application/json", bytes.NewReader(body))
++	if err != nil {
++		return "", err
++	}
++	defer res.Body.Close()
++	raw, _ := io.ReadAll(io.LimitReader(res.Body, 4<<20))
++	if res.StatusCode != 200 {
++		return "", fmt.Errorf("http %d", res.StatusCode)
++	}
++	var out struct {
++		Choices []struct {
++			Message struct {
++				Content string `json:"content"`
++			} `json:"message"`
++		} `json:"choices"`
++	}
++	if err := json.Unmarshal(raw, &out); err != nil || len(out.Choices) == 0 {
++		return "", fmt.Errorf("bad response")
++	}
++	return strings.TrimSpace(out.Choices[0].Message.Content), nil
++}
++
++// llmReply tries the sidecars in order, grounding the prompt with up to 3 library passages.
++func (h *Host) llmReply(prompt string) (text, mode, base string, ok bool) {
++	eps := llmEndpoints()
++	if len(eps) == 0 {
++		return "", "", "", false
++	}
++	var ctx strings.Builder
++	for i, hit := range h.search(prompt) {
++		if i == 3 {
++			break
++		}
++		t := hit.Text
++		if len(t) > 1200 {
++			t = t[:1200]
++		}
++		ctx.WriteString("- " + hit.Title + ": " + t + "\n")
++	}
++	system := "You are Arcis, a local-first assistant running on the user's own hardware. Be concise and accurate."
++	if ctx.Len() > 0 {
++		system += "\nRelevant passages from the local library (use them if helpful):\n" + ctx.String()
++	}
++	for i, b := range eps {
++		if !llmUp(b) {
++			continue
++		}
++		if t, err := chatOnce(b, llmModel(), system, prompt); err == nil && t != "" {
++			m := "local-llm"
++			if i > 0 {
++				m = "vps-llm"
++			}
++			return t, m, b, true
++		}
++	}
++	return "", "", "", false
++}
+diff --git a/internal/host/llm_test.go b/internal/host/llm_test.go
+new file mode 100644
+index 0000000..0499ff8
+--- /dev/null
++++ b/internal/host/llm_test.go
+@@ -0,0 +1,68 @@
++package host
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"strings"
++	"testing"
++)
++
++func TestLoopbackOnly(t *testing.T) {
++	for _, u := range []string{"http://127.0.0.1:8096", "http://localhost:1", "http://[::1]:9"} {
++		if !isLoopbackBase(u) {
++			t.Fatalf("want loopback %s", u)
++		}
++	}
++	for _, u := range []string{"https://api.example.com", "http://10.0.0.1:8080", "http://evil.com:8096", "ftp://127.0.0.1"} {
++		if isLoopbackBase(u) {
++			t.Fatalf("want refused %s", u)
++		}
++	}
++}
++
++func TestInferUsesSidecarThenFallsBack(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path == "/health" {
++			w.Write([]byte(`{"status":"ok"}`))
++			return
++		}
++		if r.URL.Path == "/v1/chat/completions" {
++			w.Write([]byte(`{"choices":[{"message":{"content":"from-sidecar"}}]}`))
++			return
++		}
++		w.WriteHeader(404)
++	}))
++	defer srv.Close()
++	dir := t.TempDir()
++	h := New(dir, "visio")
++	// primary down, fallback = fake sidecar
++	os.Setenv("ARCIS_LLM_URL", "http://127.0.0.1:1")
++	os.Setenv("ARCIS_LLM_FALLBACK", srv.URL)
++	defer os.Unsetenv("ARCIS_LLM_URL")
++	defer os.Unsetenv("ARCIS_LLM_FALLBACK")
++	text, mode, _, ok := h.llmReply("hello")
++	if !ok || text != "from-sidecar" || mode != "vps-llm" {
++		t.Fatalf("got %q %q %v", text, mode, ok)
++	}
++	// everything off -> embedded path
++	os.Setenv("ARCIS_LLM_URL", "off")
++	os.Unsetenv("ARCIS_LLM_FALLBACK")
++	if _, _, _, ok := h.llmReply("hello"); ok {
++		t.Fatal("want no sidecar")
++	}
++	addr, err := h.Listen(0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	res, err := http.Post("http://"+addr+"/infer", "application/json", strings.NewReader(`{"prompt":"arcis architecture"}`))
++	if err != nil {
++		t.Fatal(err)
++	}
++	var out map[string]string
++	_ = json.NewDecoder(res.Body).Decode(&out)
++	if out["mode"] != "embedded" {
++		t.Fatalf("want embedded, got %+v", out)
++	}
++}
+diff --git a/internal/host/pull.go b/internal/host/pull.go
+index e612183..33aebc5 100644
+--- a/internal/host/pull.go
++++ b/internal/host/pull.go
+@@ -17,6 +17,9 @@ type PullJob struct {
+ }
+ 
+ func (h *Host) StartHousePull() {
++	if os.Getenv("ARCIS_NO_PULL") == "1" {
++		return // local-first: weights are pre-staged; /models/pull still works on request
++	}
+ 	for _, m := range HouseModels() {
+ 		_, _ = h.startPull(m.ID)
+ 	}
+-- 
+2.47.3
+
