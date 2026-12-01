@@ -1,0 +1,18 @@
+# coven and coven-improve: one promote script, exact arguments only.
+# No shell, no wildcards, no general sudo.
+# Installed at /etc/sudoers.d/coven-improve (root 0440).
+# Validate: visudo -c -f this-file && visudo -c
+Defaults:coven !requiretty, env_reset
+Defaults:coven-improve !requiretty, env_reset
+coven ALL=(root) NOPASSWD: /opt/coven/bin/coven-promote.sh www
+coven ALL=(root) NOPASSWD: /opt/coven/bin/coven-promote.sh coven-bin
+coven ALL=(root) NOPASSWD: /opt/coven/bin/coven-promote.sh engine
+coven ALL=(root) NOPASSWD: /opt/coven/bin/coven-promote.sh rollback-www
+coven ALL=(root) NOPASSWD: /opt/coven/bin/coven-promote.sh rollback-coven-bin
+coven ALL=(root) NOPASSWD: /opt/coven/bin/coven-promote.sh rollback-engine
+coven-improve ALL=(root) NOPASSWD: /opt/coven/bin/coven-promote.sh www
+coven-improve ALL=(root) NOPASSWD: /opt/coven/bin/coven-promote.sh coven-bin
+coven-improve ALL=(root) NOPASSWD: /opt/coven/bin/coven-promote.sh engine
+coven-improve ALL=(root) NOPASSWD: /opt/coven/bin/coven-promote.sh rollback-www
+coven-improve ALL=(root) NOPASSWD: /opt/coven/bin/coven-promote.sh rollback-coven-bin
+coven-improve ALL=(root) NOPASSWD: /opt/coven/bin/coven-promote.sh rollback-engine
