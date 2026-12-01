@@ -1,0 +1,122 @@
+--- app.py	2026-11-19 13:10:16.671581350 -0500
++++ new/app.py	2026-11-19 13:16:12.648575359 -0500
+@@ -14,6 +14,7 @@
+ from zoneinfo import ZoneInfo
+ import scenarios as Sc
+ import recipebook as Rb
++import covensso as Cs
+ import sys
+ Rb.bind(sys.modules[__name__])
+ 
+@@ -50,6 +51,7 @@
+ SIGNALS = Path(os.environ.get('STRATEGY_SIGNALS', BASE / 'signals.json'))
+ LEVELS = {0: 'Off', 1: 'Suggestions', 2: 'Confirm', 3: 'Auto with limits', 4: 'Full auto'}
+ ADMIN_IDS = {x.strip() for x in os.environ.get('ADMIN_DISCORD_IDS', '').split(',') if x.strip()}
++Cs.bind(sys.modules[__name__], os.environ.get('COVEN_INTROSPECT_URL'))  # coven SSO (additive; Discord unchanged)
+ UI_VERSION = 'stratpicker1'  # must match community.js UI_VERSION and the ?v= on portfolios.html
+ MAX_SCENARIOS = int(os.environ.get('MAX_SCENARIOS_PER_USER', str(Sc.MAX_SCENARIOS_PER_USER)))
+ _CAT = {'mtime': None, 'data': {}}
+@@ -203,6 +205,7 @@
+     c.execute('CREATE INDEX IF NOT EXISTS proposals_scenario ON proposals(scenario_id, status)')
+     c.execute('CREATE INDEX IF NOT EXISTS strategy_log_scenario ON strategy_log(scenario_id, id)')
+     Rb.init_tables(c)
++    Cs.init_tables(c)
+     try:
+         Rb.regenerate(c, touch_ids=set())
+     except Exception:
+@@ -555,12 +558,18 @@
+             return x[name].value if name in x else ''
+         except http.cookies.CookieError: return ''
+     def current(self):
++        # 1) Discord community session (unchanged). 2) coven SSO (Cs.attach also sets self.coven for status/link).
++        self.coven=None
+         token=self.cookie('__Host-fizz_session')
+-        if len(token)>100: return None
+-        with connect() as c:
+-            s=c.execute('SELECT uid,csrf FROM sessions WHERE token=? AND expires>?',
+-                        (digest(token),int(time.time()))).fetchone()
+-        return dict(s) if s else None
++        s=None
++        if token and len(token)<=100:
++            with connect() as c:
++                s=c.execute('SELECT uid,csrf FROM sessions WHERE token=? AND expires>?',
++                            (digest(token),int(time.time()))).fetchone()
++        if s:
++            if self.cookie(Cs.COOKIE): Cs.attach(self)
++            return dict(s)
++        return Cs.attach(self) if self.cookie(Cs.COOKIE) else None
+     def do_GET(self): self.handle_request(False)
+     def do_POST(self): self.handle_request(True)
+     def handle_request(self,post):
+@@ -576,8 +585,10 @@
+             session=self.current()
+             if session: rate('user:'+session['uid'],USER_LIMIT)
+             if post:
+-                if not session: raise Reject(401,'Please sign in.')
+-                if self.headers.get('Origin')!=ORIGIN or not hmac.compare_digest(self.headers.get('X-CSRF-Token',''),session['csrf']):
++                coven_only=path.startswith('/api/coven/') and self.coven
++                if not session and not coven_only: raise Reject(401,'Please sign in.')
++                want_csrf=session['csrf'] if session else self.coven['csrf']
++                if self.headers.get('Origin')!=ORIGIN or not hmac.compare_digest(self.headers.get('X-CSRF-Token',''),want_csrf):
+                     raise Reject(403,'CSRF check failed.')
+                 if self.headers.get('Content-Type','').split(';')[0]!='application/json': raise Reject(415,'JSON required.')
+                 try: n=int(self.headers.get('Content-Length','0'))
+@@ -614,6 +625,13 @@
+             cookies=[f'__Host-fizz_oauth={state}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600']
+             if nxt!='/portfolios.html': cookies.append(Rb.next_cookie(nxt))
+             return self.reply(302,dict(),cookies,target)
++        if path=='/auth/discord/link':
++            # Connect a Discord account to the signed-in coven login (coven SSO required).
++            return Cs.link_start(self, urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query))
++        if path=='/api/coven/status':
++            return self.reply(200, Cs.status(self, session))
++        if path=='/api/coven/links':
++            return Cs.admin_links(self, session)
+         if path=='/auth/discord/callback':
+             q=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+             state=q.get('state',[''])[0]
+@@ -632,6 +650,8 @@
+             if not isinstance(token,str) or not token: raise Reject(502,'Discord authorization failed.')
+             profile=discord_request('https://discord.com/api/v10/users/@me',token=token)
+             # Only id, username and avatar retained; OAuth tokens never stored.
++            pending=Cs.link_pending(state)
++            if pending: return Cs.link_finish(self, pending, profile)
+             session_token,_=user_login(profile)
+             nxt=Rb.safe_next(self.cookie('__Host-fizz_next'))
+             return self.reply(302,dict(),[session_cookie(session_token),'__Host-fizz_oauth=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0',Rb.next_cookie('',0)], nxt)
+@@ -639,7 +659,7 @@
+         if path=='/api/prices':
+             return self.reply(200,dict(prices={s:str(p) for s,p in prices.items()},built=built,fresh=fresh))
+         if path=='/api/me':
+-            if not session: return self.reply(200,dict(logged_in=False))
++            if not session: return self.reply(200,dict(logged_in=False,coven=Cs.public(self)))
+             q=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+             want=(q.get('scenario') or [None])[0]
+             with connect() as c:
+@@ -656,7 +676,7 @@
+                                        strategy=dict(st) if st else None,proposals=props,strategy_log=log,
+                                        scenario_id=sid,scenario=current,scenario_fallback=bool(want and want!=sid),scenarios=scenarios,tiers=Sc.tier_meta(),is_admin=is_admin(session['uid'])))
+         if path=='/api/overview':
+-            if not session: return self.reply(200,dict(logged_in=False))
++            if not session: return self.reply(200,dict(logged_in=False,coven=Cs.public(self)))
+             with connect() as c:
+                 if fresh:
+                     for row in c.execute('SELECT id FROM scenarios WHERE uid=? AND archived=0',(session['uid'],)).fetchall(): record_equity(c,row['id'],prices)
+@@ -825,6 +845,7 @@
+             return self.reply(200,dict(scenarios=out,active=None,tiers=Sc.tier_meta(),cap=MAX_SCENARIOS))
+         raise Reject(404,'Not found.')
+     def post(self,path,session,b):
++        if path.startswith('/api/coven/'): return Cs.api_post(self,path,session,b)
+         uid=session['uid']
+         if path=='/api/recipes' or path.startswith('/api/recipes/'):
+             return self.reply(200, Rb.api_post(path, session, b))
+@@ -832,7 +853,8 @@
+             return self.scenario_routes(path,session,b)
+         if path=='/api/logout':
+             with connect() as c: c.execute('DELETE FROM sessions WHERE token=?',(digest(self.cookie('__Host-fizz_session')),))
+-            return self.reply(200,dict(ok=True),[session_cookie('',0)])
++            # Also drop this browser's coven site cookie (console sign-out at /coven/ revokes it everywhere).
++            return self.reply(200,dict(ok=True),[session_cookie('',0),Cs.COOKIE+'=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0'])
+         if path=='/api/settings':
+             if set(b)!={'anonymous'} or type(b['anonymous']) is not bool: raise Reject(400,'Expected anonymous boolean.')
+             with connect() as c: c.execute('UPDATE users SET anonymous=? WHERE id=?',(int(b['anonymous']),uid))

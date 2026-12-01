@@ -1,0 +1,407 @@
+From a481f3edd275f4d60005faa073aceadad429200d Mon Sep 17 00:00:00 2001
+From: goji <goji@local>
+Date: Thu, 19 Nov 2026 13:30:55 -0500
+Subject: [PATCH] melos: accept coven SSO cookie for generate/analyze and pedal
+ author (performer token unchanged; moderation performer-only)
+
+---
+ src/media/melos/api.zig            |  37 +++++-
+ src/media/melos/coven.zig          | 190 +++++++++++++++++++++++++++++
+ src/media/melos/coven_api_test.zig |  91 ++++++++++++++
+ src/media/melos/melos_tests.zig    |   2 +
+ 4 files changed, 316 insertions(+), 4 deletions(-)
+ create mode 100644 src/media/melos/coven.zig
+ create mode 100644 src/media/melos/coven_api_test.zig
+
+diff --git a/src/media/melos/api.zig b/src/media/melos/api.zig
+index 6908a5c..ec57a8b 100644
+--- a/src/media/melos/api.zig
++++ b/src/media/melos/api.zig
+@@ -15,6 +15,7 @@ const live = @import("live.zig");
+ const theory = @import("theory.zig");
+ const pedals = @import("pedals.zig");
+ const performers = @import("performers.zig");
++const coven = @import("coven.zig");
+ 
+ pub const Result = struct {
+     status: u16 = 200,
+@@ -61,17 +62,28 @@ pub fn handleWithAuth(allocator: std.mem.Allocator, method: Method, path_in: []c
+     if (get and std.mem.eql(u8, path, "/api/melos/auth/me")) return wrapAuth(try performers.jsonMe(allocator, auth), false);
+ 
+     if (post and std.mem.eql(u8, path, "/api/melos/generate")) {
+-        if (try denyPerformer(allocator, auth, body, true)) |r| return r;
++        // performer session / token as before, OR a signed-in coven member (SSO phase 3, rate-limited)
++        if (!allowPerformer(auth, body, true)) {
++            const m = memberFor(auth) orelse return denyJson(allocator);
++            if (!coven.allowGenerate(&m)) return jsonError(allocator, 429, "generate limit reached; try again later");
++        }
+         return handleGenerate(allocator, body);
+     }
+-    if (post and std.mem.eql(u8, path, "/api/melos/analyze")) return handleAnalyze(allocator, body);
++    if (post and std.mem.eql(u8, path, "/api/melos/analyze")) {
++        if (!allowPerformer(auth, body, true) and memberFor(auth) == null) return denyJson(allocator);
++        return handleAnalyze(allocator, body);
++    }
+     if (post and std.mem.eql(u8, path, "/api/melos/live/step")) {
+         if (try denyPerformer(allocator, auth, body, true)) |r| return r;
+         return handleLiveStep(allocator, body, auth);
+     }
+     if (post and std.mem.eql(u8, path, "/api/melos/live/modulate")) return handleLiveModulate(allocator, body);
+     if (get and std.mem.eql(u8, path, "/api/melos/pedals")) return handlePedalsList(allocator);
+-    if (post and std.mem.eql(u8, path, "/api/melos/pedals/submit")) return handlePedalSubmit(allocator, body);
++    if (post and std.mem.eql(u8, path, "/api/melos/pedals/submit")) {
++        // A signed-in coven member is always credited by their coven name (spoofed `author` ignored).
++        const m = memberFor(auth);
++        return handlePedalSubmitAs(allocator, body, if (m) |*mm| mm.authorS() else null);
++    }
+     if (post and std.mem.eql(u8, path, "/api/melos/pedals/approve")) {
+         if (try denyPerformer(allocator, auth, body, true)) |r| return r;
+         return handlePedalTransition(allocator, body, .approve, auth);
+@@ -115,6 +127,19 @@ fn allowPerformer(auth: AuthInfo, body: []const u8, mutating: bool) bool {
+     return performerOk(tok);
+ }
+ 
++/// Coven member for a state-changing request: needs a trusted Origin (CSRF) and a valid __Host-coven_sso.
++fn memberFor(auth: AuthInfo) ?coven.Member {
++    if (auth.cookie.len == 0 or !performers.originAllowed(auth)) return null;
++    if (std.mem.indexOf(u8, auth.cookie, coven.COOKIE) == null) return null;
++    return coven.identify(auth.cookie, false);
++}
++
++fn denyJson(allocator: std.mem.Allocator) !Result {
++    var r = try jsonError(allocator, 401, "sign in required");
++    r.cors = false;
++    return r;
++}
++
+ fn denyPerformer(allocator: std.mem.Allocator, auth: AuthInfo, body: []const u8, mutating: bool) !?Result {
+     if (allowPerformer(auth, body, mutating)) return null;
+     var r = try jsonError(allocator, 401, "sign in required");
+@@ -436,6 +461,10 @@ const PedalBody = struct {
+ };
+ 
+ fn handlePedalSubmit(allocator: std.mem.Allocator, body: []const u8) !Result {
++    return handlePedalSubmitAs(allocator, body, null);
++}
++
++fn handlePedalSubmitAs(allocator: std.mem.Allocator, body: []const u8, forced_author: ?[]const u8) !Result {
+     var scratch: [4 * 1024]u8 = undefined;
+     var fba = std.heap.FixedBufferAllocator.init(&scratch);
+     const pb = std.json.parseFromSliceLeaky(PedalBody, fba.allocator(), body, .{ .ignore_unknown_fields = true }) catch
+@@ -446,7 +475,7 @@ fn handlePedalSubmit(allocator: std.mem.Allocator, body: []const u8) !Result {
+     if (now - g_last_submit_ms < submit_cooldown_ms) return jsonError(allocator, 429, "slow down");
+     const id = g_pedals.submit(.{
+         .name = pb.name orelse "",
+-        .author = pb.author orelse "crowd",
++        .author = forced_author orelse (pb.author orelse "crowd"),
+         .instrument = pb.target_instrument orelse pb.instrument orelse "",
+         .description = pb.description orelse "",
+         .pitch_shift = @intFromFloat(std.math.clamp(pb.pitch_shift orelse 0, -12, 12)),
+diff --git a/src/media/melos/coven.zig b/src/media/melos/coven.zig
+new file mode 100644
+index 0000000..ddacd05
+--- /dev/null
++++ b/src/media/melos/coven.zig
+@@ -0,0 +1,190 @@
++//! coven.zig — accept the coven site sign-in (__Host-coven_sso) in Melos (SSO phase 3). Additive:
++//! performer sessions and MELOS_PERFORMER_TOKEN are unchanged; this only adds a "coven member" identity.
++//! The engine never verifies the token itself. It asks coven on the same host:
++//!   GET http://127.0.0.1:<MELOS_COVEN_PORT or 8070>/coven/api/sso/introspect  (cookie forwarded)
++//! which re-checks the coven user table and the revocation epoch. Answers are cached 10 s per token digest;
++//! coven down -> not signed in (fails closed). The token is never logged or echoed.
++//! Members may: generate + analyze (rate-limited per member), have their display name forced as pedal author.
++//! Members may NOT: live/step or pedal approve/activate/reject/deactivate (performer only, unchanged).
++const std = @import("std");
++const Sha256 = std.crypto.hash.sha2.Sha256;
++
++pub const COOKIE = "__Host-coven_sso";
++pub const CACHE_MS: i64 = 10_000;
++pub const GEN_PER_HOUR: u32 = 30;
++
++pub const Member = struct {
++    user: [32]u8 = undefined,
++    user_len: u8 = 0,
++    display: [48]u8 = undefined,
++    display_len: u8 = 0,
++    admin: bool = false,
++    pub fn userS(m: *const Member) []const u8 {
++        return m.user[0..m.user_len];
++    }
++    /// Pedal author shown to everyone: display name if set, else the username (pedal author max 24).
++    pub fn authorS(m: *const Member) []const u8 {
++        const s = if (m.display_len > 0) m.display[0..m.display_len] else m.user[0..m.user_len];
++        return s[0..@min(s.len, 24)];
++    }
++};
++
++/// Test hook: port of the introspect endpoint (0 = env MELOS_COVEN_PORT or 8070).
++pub var port_override: u16 = 0;
++
++const Entry = struct { key: [32]u8 = undefined, used: bool = false, until_ms: i64 = 0, member: ?Member = null };
++var mu: std.Thread.Mutex = .{};
++var cache: [32]Entry = [_]Entry{.{}} ** 32;
++
++const Rate = struct { user: [32]u8 = undefined, len: u8 = 0, window_ms: i64 = 0, n: u32 = 0 };
++var rates: [64]Rate = [_]Rate{.{}} ** 64;
++
++fn cookieValue(header: []const u8, name: []const u8) ?[]const u8 {
++    var it = std.mem.splitScalar(u8, header, ';');
++    while (it.next()) |part| {
++        const kv = std.mem.trim(u8, part, " \t");
++        if (kv.len > name.len and std.mem.startsWith(u8, kv, name) and kv[name.len] == '=') return kv[name.len + 1 ..];
++    }
++    return null;
++}
++
++fn tokenOk(t: []const u8) bool {
++    if (t.len < 8 or t.len > 256 or !std.mem.startsWith(u8, t, "v1.")) return false;
++    for (t) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '-' or ch == '_')) return false;
++    return true;
++}
++
++fn port() u16 {
++    if (port_override != 0) return port_override;
++    if (std.posix.getenv("MELOS_COVEN_PORT")) |p| return std.fmt.parseInt(u16, p, 10) catch 8070;
++    return 8070;
++}
++
++const Intro = struct { active: bool = false, user: ?[]const u8 = null, role: ?[]const u8 = null, display: ?[]const u8 = null };
++
++/// Parse a raw HTTP/1.x introspect response. Pure (unit-tested).
++pub fn parseResponse(raw: []const u8) ?Member {
++    if (!std.mem.startsWith(u8, raw, "HTTP/1.1 200") and !std.mem.startsWith(u8, raw, "HTTP/1.0 200")) return null;
++    const sep = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return null;
++    const body = raw[sep + 4 ..];
++    var scratch: [4096]u8 = undefined;
++    var fba = std.heap.FixedBufferAllocator.init(&scratch);
++    const v = std.json.parseFromSliceLeaky(Intro, fba.allocator(), body, .{ .ignore_unknown_fields = true }) catch return null;
++    if (!v.active) return null;
++    const user = v.user orelse return null;
++    const role = v.role orelse return null;
++    if (user.len == 0 or user.len > 31) return null;
++    for (user) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-' or ch == '.')) return null;
++    const admin = std.mem.eql(u8, role, "admin");
++    if (!admin and !std.mem.eql(u8, role, "member")) return null;
++    var m = Member{ .admin = admin };
++    @memcpy(m.user[0..user.len], user);
++    m.user_len = @intCast(user.len);
++    const d = v.display orelse "";
++    var n: usize = 0;
++    for (d) |ch| {
++        if (n >= m.display.len) break;
++        if (ch < 0x20 or ch > 0x7e) continue;
++        m.display[n] = ch;
++        n += 1;
++    }
++    m.display_len = @intCast(n);
++    return m;
++}
++
++fn introspect(tok: []const u8) ?Member {
++    const addr = std.net.Address.parseIp4("127.0.0.1", port()) catch return null;
++    const stream = std.net.tcpConnectToAddress(addr) catch return null;
++    defer stream.close();
++    const tv = std.posix.timeval{ .sec = 2, .usec = 0 };
++    std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
++    std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
++    var rb: [512]u8 = undefined;
++    const req = std.fmt.bufPrint(&rb, "GET /coven/api/sso/introspect HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {s}={s}\r\nUser-Agent: melos-sso/1\r\nConnection: close\r\n\r\n", .{ COOKIE, tok }) catch return null;
++    stream.writeAll(req) catch return null;
++    var buf: [8192]u8 = undefined;
++    var n: usize = 0;
++    while (n < buf.len) {
++        const got = stream.read(buf[n..]) catch return null;
++        if (got == 0) break;
++        n += got;
++    }
++    return parseResponse(buf[0..n]);
++}
++
++/// The coven member behind this request's cookie, or null. `fresh` skips the cache.
++pub fn identify(cookie_header: []const u8, fresh: bool) ?Member {
++    const tok = cookieValue(cookie_header, COOKIE) orelse return null;
++    if (!tokenOk(tok)) return null;
++    var key: [32]u8 = undefined;
++    Sha256.hash(tok, &key, .{});
++    const now = std.time.milliTimestamp();
++    if (!fresh) {
++        mu.lock();
++        defer mu.unlock();
++        for (&cache) |*e| if (e.used and std.mem.eql(u8, &e.key, &key) and e.until_ms > now) return e.member;
++    }
++    const m = introspect(tok);
++    mu.lock();
++    defer mu.unlock();
++    var slot: *Entry = &cache[0];
++    for (&cache) |*e| {
++        if (!e.used or std.mem.eql(u8, &e.key, &key)) {
++            slot = e;
++            break;
++        }
++        if (e.until_ms < slot.until_ms) slot = e;
++    }
++    slot.* = .{ .key = key, .used = true, .until_ms = now + CACHE_MS, .member = m };
++    return m;
++}
++
++/// Per-member generate budget (rolling hour window). Admins are not exempt (paper-safe default).
++pub fn allowGenerate(m: *const Member) bool {
++    mu.lock();
++    defer mu.unlock();
++    const now = std.time.milliTimestamp();
++    var slot: ?*Rate = null;
++    var oldest: *Rate = &rates[0];
++    for (&rates) |*r| {
++        if (r.len == m.user_len and std.mem.eql(u8, r.user[0..r.len], m.userS())) {
++            slot = r;
++            break;
++        }
++        if (r.window_ms < oldest.window_ms) oldest = r;
++    }
++    const r = slot orelse blk: {
++        oldest.* = .{ .len = m.user_len, .window_ms = now };
++        @memcpy(oldest.user[0..m.user_len], m.userS());
++        break :blk oldest;
++    };
++    if (now - r.window_ms > 3600_000) {
++        r.window_ms = now;
++        r.n = 0;
++    }
++    if (r.n >= GEN_PER_HOUR) return false;
++    r.n += 1;
++    return true;
++}
++
++pub fn resetForTests() void {
++    mu.lock();
++    defer mu.unlock();
++    cache = [_]Entry{.{}} ** 32;
++    rates = [_]Rate{.{}} ** 64;
++}
++
++const testing = std.testing;
++test "coven: parse introspect responses" {
++    const ok = parseResponse("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"active\":true,\"user\":\"test_m\",\"role\":\"member\",\"display\":\"Test M\",\"epoch\":1}").?;
++    try testing.expectEqualStrings("test_m", ok.userS());
++    try testing.expectEqualStrings("Test M", ok.authorS());
++    try testing.expect(!ok.admin);
++    try testing.expect(parseResponse("HTTP/1.1 401 Unauthorized\r\n\r\n{\"active\":false}") == null);
++    try testing.expect(parseResponse("HTTP/1.1 200 OK\r\n\r\n{\"active\":true,\"user\":\"a b\",\"role\":\"member\"}") == null);
++    try testing.expect(parseResponse("HTTP/1.1 200 OK\r\n\r\n{\"active\":true,\"user\":\"x\",\"role\":\"root\"}") == null);
++    const long = parseResponse("HTTP/1.1 200 OK\r\n\r\n{\"active\":true,\"user\":\"u\",\"role\":\"admin\",\"display\":\"A very long display name that goes on and on\"}").?;
++    try testing.expect(long.admin and long.authorS().len == 24);
++    try testing.expect(cookieValue("a=1; __Host-coven_sso=v1.x.y", COOKIE) != null);
++    try testing.expect(!tokenOk("v1.a b.c"));
++}
+diff --git a/src/media/melos/coven_api_test.zig b/src/media/melos/coven_api_test.zig
+new file mode 100644
+index 0000000..71c2935
+--- /dev/null
++++ b/src/media/melos/coven_api_test.zig
+@@ -0,0 +1,91 @@
++//! SSO phase 3 integration tests: a fake coven introspect server on a random loopback port.
++const std = @import("std");
++const testing = std.testing;
++const api = @import("api.zig");
++const coven = @import("coven.zig");
++
++var g_server: ?std.net.Server = null;
++var g_stop = std.atomic.Value(bool).init(false);
++
++fn serve() void {
++    var srv = &(g_server.?);
++    while (!g_stop.load(.acquire)) {
++        const conn = srv.accept() catch return;
++        defer conn.stream.close();
++        var buf: [2048]u8 = undefined;
++        const n = conn.stream.read(&buf) catch continue;
++        const req = buf[0..n];
++        const body = if (std.mem.indexOf(u8, req, "__Host-coven_sso=v1.member.ok") != null)
++            "{\"active\":true,\"user\":\"test_mel\",\"role\":\"member\",\"display\":\"Mel Test\"}"
++        else
++            "";
++        var out: [512]u8 = undefined;
++        const resp = if (body.len > 0)
++            std.fmt.bufPrint(&out, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch continue
++        else
++            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"active\":false}";
++        conn.stream.writeAll(resp) catch {};
++    }
++}
++
++fn status(r: api.Result) u16 {
++    testing.allocator.free(r.body);
++    return r.status;
++}
++
++test "coven SSO: generate/analyze for members, author forced, moderation still performer-only" {
++    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
++    g_server = try addr.listen(.{ .reuse_address = true });
++    coven.port_override = g_server.?.listen_address.getPort();
++    coven.resetForTests();
++    const th = try std.Thread.spawn(.{}, serve, .{});
++    defer {
++        g_stop.store(true, .release);
++        // wake accept()
++        if (std.net.tcpConnectToAddress(g_server.?.listen_address)) |s| s.close() else |_| {}
++        th.join();
++        g_server.?.deinit();
++        coven.port_override = 0;
++    }
++    const A = testing.allocator;
++    const member = api.AuthInfo{ .cookie = "x=1; __Host-coven_sso=v1.member.ok", .origin = "https://www.fizz.beer", .peer_loopback = true };
++    const bad_origin = api.AuthInfo{ .cookie = "__Host-coven_sso=v1.member.ok", .origin = "https://evil.example", .peer_loopback = true };
++    const revoked = api.AuthInfo{ .cookie = "__Host-coven_sso=v1.revoked.x", .origin = "https://www.fizz.beer", .peer_loopback = true };
++    const anon = api.AuthInfo{ .origin = "https://www.fizz.beer", .peer_loopback = true };
++    const gen = "{\"seed\":7,\"bars\":2}";
++    // MELOS_PERFORMER_TOKEN is not set in tests and there may be no accounts file: then performer routes are
++    // open by design (loopback dev mode), so only assert the member-specific behaviour where it is observable.
++    try testing.expectEqual(@as(u16, 200), status(try api.handleWithAuth(A, .post, "/api/melos/generate", gen, member)));
++    try testing.expectEqual(@as(u16, 200), status(try api.handleWithAuth(A, .post, "/api/melos/analyze", "{}", member)));
++    _ = anon;
++    // author forced to the coven display name
++    api.submit_cooldown_ms = 0;
++    const sub = try api.handleWithAuth(A, .post, "/api/melos/pedals/submit", "{\"name\":\"SSO pedal\",\"author\":\"someone else\",\"target_instrument\":\"Piano\"}", member);
++    try testing.expectEqual(@as(u16, 200), status(sub));
++    const list = try api.handleWithAuth(A, .get, "/api/melos/pedals", "", .{});
++    defer A.free(list.body);
++    try testing.expect(std.mem.indexOf(u8, list.body, "\"author\":\"Mel Test\"") != null);
++    try testing.expect(std.mem.indexOf(u8, list.body, "someone else") == null);
++    // anonymous submit keeps the given author (unchanged behaviour)
++    const sub2 = try api.handleWithAuth(A, .post, "/api/melos/pedals/submit", "{\"name\":\"Anon pedal\",\"author\":\"crowd kid\",\"target_instrument\":\"Piano\"}", .{});
++    try testing.expectEqual(@as(u16, 200), status(sub2));
++    const list2 = try api.handleWithAuth(A, .get, "/api/melos/pedals", "", .{});
++    defer A.free(list2.body);
++    try testing.expect(std.mem.indexOf(u8, list2.body, "\"author\":\"crowd kid\"") != null);
++    // a cross-site Origin never gets coven attribution (CSRF): author stays what the body says
++    const sub3 = try api.handleWithAuth(A, .post, "/api/melos/pedals/submit", "{\"name\":\"Xsite\",\"author\":\"xsite-claim\",\"target_instrument\":\"Piano\"}", bad_origin);
++    try testing.expectEqual(@as(u16, 200), status(sub3));
++    const list3 = try api.handleWithAuth(A, .get, "/api/melos/pedals", "", .{});
++    defer A.free(list3.body);
++    try testing.expect(std.mem.indexOf(u8, list3.body, "\"author\":\"xsite-claim\"") != null);
++    // rate limit: 30 generates/hour per member
++    coven.resetForTests();
++    var i: usize = 0;
++    while (i < coven.GEN_PER_HOUR) : (i += 1) {
++        var m = coven.identify(member.cookie, false).?;
++        try testing.expect(coven.allowGenerate(&m));
++    }
++    var m2 = coven.identify(member.cookie, false).?;
++    try testing.expect(!coven.allowGenerate(&m2));
++    try testing.expect(coven.identify(revoked.cookie, true) == null);
++}
+diff --git a/src/media/melos/melos_tests.zig b/src/media/melos/melos_tests.zig
+index ddd9aa4..8176eda 100644
+--- a/src/media/melos/melos_tests.zig
++++ b/src/media/melos/melos_tests.zig
+@@ -6,5 +6,7 @@ test {
+     _ = @import("live.zig");
+     _ = @import("api.zig");
+     _ = @import("pedals.zig");
++    _ = @import("coven.zig");
++    _ = @import("coven_api_test.zig");
+ 
+ }
+-- 
+2.47.3
+

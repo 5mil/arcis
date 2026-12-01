@@ -1,0 +1,11 @@
+/* Member home tiles. Relies on assets/site.css variables and card/tile layout. */
+.home-tiles{grid-template-columns:repeat(auto-fill,minmax(240px,1fr));margin-top:16px}
+.home-tiles a.card{color:inherit;text-decoration:none;min-height:9.5rem}
+.home-tiles a.card:hover{border-color:var(--ac,#58a6ff);text-decoration:none}
+.home-tiles .nm{font-size:17px;font-weight:700}
+.home-tiles .sub{margin:0}
+.home-tiles .st{margin-top:auto;color:var(--mu,#8b949e);font-size:13px}
+.home-tiles .st.on{color:var(--pos,#3fb950)}
+.home-tiles .card.admin{border-color:#5a3f80}
+.home-tiles .card.admin .nm{color:var(--vi,#bc8cff)}
+#home-who{font-weight:600}

@@ -1,0 +1,6 @@
+/* Trading hub. Relies on site.css + coven-home.css card layout. */
+.trade-tabs{display:flex;flex-wrap:wrap;gap:8px 16px;margin:14px 0 8px}
+.trade-tabs a{color:var(--mu,#8b949e);text-decoration:none;border-bottom:2px solid transparent;padding-bottom:2px}
+.trade-tabs a:hover{color:var(--tx,#e6edf3);text-decoration:none}
+.trade-tabs a.on{color:var(--tx,#e6edf3);font-weight:600;border-bottom-color:var(--ac,#58a6ff)}
+#you,#house,#coven{scroll-margin-top:4rem}

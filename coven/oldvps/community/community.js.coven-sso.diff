@@ -1,0 +1,19 @@
+--- community.js	2026-11-19 13:10:34.059671237 -0500
++++ new/community.js	2026-11-19 13:20:07.593367794 -0500
+@@ -355,6 +355,7 @@
+  pricesFresh=!!p.fresh;pricesBuilt=p.built;currentPrices=p.prices||{};latestLeaders=l;
+  const selected=$('symbol').value;$('symbol').replaceChildren();for(const s of Object.keys(currentPrices).sort()){const o=document.createElement('option');o.value=s;o.textContent=`${s} · ${priceUSD(currentPrices[s])}`;$('symbol').appendChild(o);}if(currentPrices[selected])$('symbol').value=selected;
+  loggedIn=!!ov.logged_in;$('welcome').hidden=loggedIn;$('account').hidden=!loggedIn;
++ covenPrompt(ov);
+  if(loggedIn){
+   csrf=ov.csrf;latestOv=ov;isAdmin=!!ov.is_admin;$('name').textContent=ov.username||'—';$('anonymous').checked=!!ov.anonymous;const ids=(ov.scenarios||[]).map(s=>s.id);
+   if(!view)setView(ids.length>1?'overall':(ids[0]||'overall'));
+@@ -429,6 +430,8 @@
+  $('ticket').textContent=text+(valid?' · Snapshot preview, not a locked quote.':' · Cannot fill: stale prices, insufficient balance/holdings or below minimum.');return valid?text:null;
+ }
+ $('login').addEventListener('click',()=>{location.href='/auth/discord';});
++// Coven SSO (additive): a browser signed in at /coven/ without a paper account yet gets a one-click "create" (no auto-create).
++function covenPrompt(ov){let b=document.getElementById('coven-create');const cv=!ov.logged_in&&ov.coven&&!ov.coven.paper_account?ov.coven:null;if(!cv){if(b)b.remove();return;}if(!b){b=document.createElement('button');b.id='coven-create';b.type='button';$('login').before(b,' ');b.addEventListener('click',async()=>{const c=b._cv;if(!c||busy)return;if(!window.confirm('Create a fresh paper account for '+c.display+' (coven login)? If you already trade here with Discord, connect Discord from your coven Account page instead.'))return;b.disabled=true;try{csrf=c.csrf;await api('/api/coven/account',{});say('Paper account created.');await refresh();}catch(e){say(e.message,'warn');}finally{b.disabled=false;}});}b._cv=cv;b.textContent='Create my paper account ('+cv.display+')';}
+ $('side').addEventListener('change',()=>{$('amount-label').textContent=$('side').value==='buy'?'Virtual USD to spend (fee extra)':'Coin units to sell';$('submit').textContent='Review paper '+$('side').value;previewTicket();});
+ $('trade').addEventListener('submit',async e=>{e.preventDefault();if(busy||!pricesFresh||view==='overall')return;const ticket=previewTicket();if(!ticket)return;busy=true;$('submit').disabled=true;const nm=(currentScenario()||{}).name||'this scenario';try{const order=withScenario({side:$('side').value,symbol:$('symbol').value,amount:$('amount').value.trim(),request_id:crypto.randomUUID()});const quote=await api('/api/preview',order);if(!window.confirm(`Confirm PAPER ${order.side} ${order.symbol} in “${nm}”:\nQuantity ${quote.qty} @ $${quote.price}\nFee $${quote.fee} · Net total $${quote.total}\nCash after $${quote.cash_after}\nThe trade is rejected if this price or cash result changes before execution.`))return;await api('/api/trade',{...order,expected_price:quote.price,expected_cash_after:quote.cash_after});$('amount').value='';busy=false;await refresh();say(`Paper trade recorded in “${nm}”. No real money moved.`,'ok');}catch(e){say(e.message,'warn');}finally{busy=false;$('submit').disabled=!pricesFresh;}});
+ $('strat-form').addEventListener('submit',e=>{e.preventDefault();const nm=(currentScenario()||{}).name||'this scenario';if(!pkStrat.valid()){say('Pick a strategy first, or set the level to Off.','warn');return;}const pk=pkStrat.get();act('/api/strategy',{strategy:pk.strategy,level:pk.level,max_trade_pct:Number($('strat-pct').value),max_trades_day:Number($('strat-day').value),stop_dd_pct:Number($('strat-dd').value)},`Strategy settings saved for “${nm}”. It acts at the next 4-hour check.`);});

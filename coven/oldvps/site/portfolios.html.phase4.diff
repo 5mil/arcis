@@ -1,0 +1,10 @@
+--- /tmp/p4/portfolios.html.orig	2026-11-19 13:37:58.272716323 -0500
++++ portfolios.html	2026-11-19 13:41:54.477427971 -0500
+@@ -1,6 +1,6 @@
+ <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+ <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://cdn.discordapp.com; connect-src 'self'; form-action 'none'; base-uri 'none'; object-src 'none'">
+-<meta name="referrer" content="no-referrer"><meta name="color-scheme" content="dark"><title>Portfolios · arcis paper desk</title><link rel="stylesheet" href="/assets/site.css"><link rel="stylesheet" href="/assets/community.css?v=stratpicker1"><script src="/assets/community.js?v=stratpicker1" defer></script></head><body>
++<meta name="referrer" content="no-referrer"><meta name="color-scheme" content="dark"><title>Portfolios · arcis paper desk</title><link rel="stylesheet" href="/assets/site.css"><link rel="stylesheet" href="/assets/community.css?v=stratpicker1"><link rel="stylesheet" href="/assets/coven-chrome.css?v=sso4"><script src="/assets/coven-chrome.js?v=sso4" defer></script><script src="/assets/community.js?v=covensso4" defer></script></head><body>
+ <div class="paper">PAPER ONLY · Virtual money. No wallets, deposits, exchange connections or withdrawals.</div>
+ <header><a class="brand" href="/index.html">arcis · paper desk</a><nav><a href="/index.html">Runs</a><a href="/live.html">Live</a><a class="on" href="/portfolios.html">Portfolios</a><a href="/health.html">Health</a><a href="/analytics.html">Analytics</a><a href="/research.html">Research</a><a href="/about.html">About</a><a href="/recipes/">Recipes</a></nav></header>
+ <main><h1>Your paper portfolios</h1><p class="sub">Run as many named paper scenarios as you like — each with its own starting balance, strategy and competition lane. Rankings are a simulation, not investment advice.</p>
