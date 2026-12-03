@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""arcis-ops-feeds (handoff-ops): read-only ops snapshots for Arcis Bot routines.
+
+Writes /var/lib/arcis/feeds/<name>.txt (owner arcis-bot, 0600). arcis-botd routines pull them in with
+`{feed:<name>}`. Never changes any service, never prints secrets: every line passes redact(), and no
+env, key, token, .env or secrets/ file is ever read. Runs as root (systemd oneshot, sandboxed, loopback only)
+because it reads unit state, root-owned backup dirs and improve.db read-only.
+"""
+import glob, json, os, re, sqlite3, subprocess, time, urllib.request, pwd
+
+HEARTH = os.environ.get("ARCIS_HEARTH", "/var/lib/arcis")
+OUT = os.path.join(HEARTH, "feeds")
+NOW = time.time()
+
+SERVICES = ["coven", "coven-bot", "arcis-engine", "arcis-bot", "arcis-chatq", "arcis-kb", "arcis-desk-aux",
+            "arcis-tools", "arcis-searxng", "arcis-openai-gateway", "arcis-webpush", "piper-tts",
+            "coven-research", "coven-community-fwd", "arcis-discord-bridge"]
+TIMERS = ["arcis-dgb", "arcis-feed-cache", "arcis-backup", "arcis-hearth-snapshot", "arcis-mirror",
+          "arcis-watchdog", "arcis-eval", "coven-improve", "coven-pull", "arcis-ops-feeds"]
+HEALTH = [("engine", 8080, "/health"), ("arcis-botd", 8130, "/health"), ("chatq", 8150, "/health"),
+          ("kb", 8160, "/health"), ("tools", 8145, "/health"), ("desk-aux", 8132, "/health"),
+          ("openai-gw", 8140, "/health"), ("llama-4b", 8096, "/health")]
+
+SECRET = re.compile(r"(?i)(token|secret|passw|api[_-]?key|bearer|authorization|cookie|private)[^\n]{0,200}")
+LONGTOK = re.compile(r"\b(?:[0-9a-fA-F]{32,}|[A-Za-z0-9+/=_]{40,})\b")
+PUBIP = re.compile(r"\b(?!127\.)(?!10\.)(?!192\.168\.)(?!0\.)\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b")
+
+
+def redact(s):
+    s = SECRET.sub(lambda m: m.group(1) + " <redacted>", str(s))
+    s = LONGTOK.sub("<redacted>", s)
+    return PUBIP.sub("<ip>", s)
+
+
+def sh(*cmd, t=15):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=t)
+        return r.stdout.strip()
+    except Exception as e:
+        return f"(error {e.__class__.__name__})"
+
+
+def ago(ts):
+    if not ts:
+        return "never"
+    d = NOW - ts
+    return f"{int(d // 3600)}h{int(d % 3600 // 60):02d}m ago" if d >= 3600 else f"{int(d // 60)}m ago"
+
+
+def http(port, path, t=4):
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=t) as r:
+            return r.status, r.read(4000).decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, ""
+    except Exception as e:
+        return 0, e.__class__.__name__
+
+
+def unit(u):
+    kv = dict(l.split("=", 1) for l in sh("systemctl", "show", u, "-p",
+              "ActiveState,SubState,Result,NRestarts,UnitFileState,ExecMainExitTimestamp,ActiveEnterTimestamp").splitlines() if "=" in l)
+    return kv
+
+
+def timer_line(name):
+    s = unit(name + ".service")
+    t = unit(name + ".timer")
+    nxt = sh("systemctl", "show", name + ".timer", "-p", "NextElapseUSecRealtime", "--value")
+    last = s.get("ExecMainExitTimestamp") or "-"
+    return f"- {name}: timer={t.get('ActiveState','?')} last_result={s.get('Result','?')} last_exit={last or '-'} next={nxt or '-'}"
+
+
+def feed_health():
+    L = [f"VPS ops health snapshot {time.strftime('%Y-%m-%d %H:%M %Z')}"]
+    L.append("Services:")
+    for u in SERVICES:
+        k = unit(u + ".service")
+        L.append(f"- {u}: {k.get('ActiveState','?')}/{k.get('SubState','?')} enabled={k.get('UnitFileState','?')} restarts={k.get('NRestarts','?')}")
+    failed = sh("systemctl", "--failed", "--no-legend", "--plain")
+    L.append("Failed units: " + (failed.replace("\n", "; ") if failed else "none"))
+    L.append("Health endpoints:")
+    for name, port, path in HEALTH:
+        code, body = http(port, path)
+        L.append(f"- {name}: http {code} {body[:160].replace(chr(10), ' ')}")
+    la = open("/proc/loadavg").read().split()[:3]
+    mi = {l.split(":")[0]: int(l.split()[1]) for l in open("/proc/meminfo") if l.split(":")[0] in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree")}
+    L.append(f"Load: {' '.join(la)} (cpus {os.cpu_count()})  RAM avail {mi['MemAvailable']//1048576} / {mi['MemTotal']//1048576} GiB  swap used {(mi['SwapTotal']-mi['SwapFree'])//1024} MiB")
+    for m in ("/", "/opt", "/srv", "/var"):
+        st = os.statvfs(m)
+        L.append(f"Disk {m}: {st.f_bavail*st.f_frsize//2**30} GiB free of {st.f_blocks*st.f_frsize//2**30} GiB")
+    pub = []
+    for l in sh("ss", "-Htln").splitlines():
+        p = l.split()
+        if len(p) >= 4:
+            loc = p[3]
+            host = loc.rsplit(":", 1)[0].strip("[]")
+            if not (host.startswith("127.") or host in ("::1", "localhost")):
+                pub.append(loc.rsplit(":", 1)[-1])
+    L.append("Non-loopback TCP listeners (ports): " + (", ".join(sorted(set(pub))) or "none") + "   (policy: only 22 may be public)")
+    wd = sh("journalctl", "-u", "arcis-watchdog", "--since", "-6h", "-o", "cat", "--no-pager", t=20).splitlines()
+    acts = [l for l in wd if not l.startswith(("Starting ", "Finished ")) and re.search(r"(?i)restart|alert|fail|stuck", l)]
+    L.append(f"Watchdog last 6h: {len(wd)} lines, {len(acts)} restart/alert lines")
+    L += ["  " + a[:200] for a in acts[-5:]]
+    L.append("Timers:")
+    L += [timer_line(n) for n in TIMERS]
+    return L
+
+
+def feed_desk():
+    L = [f"Paper desk ops snapshot {time.strftime('%Y-%m-%d %H:%M %Z')} (paper only)"]
+    L += [timer_line(n) for n in ("arcis-dgb", "arcis-feed-cache")]
+    for rel in ("dgb/cache/status.txt", "dgb/backtest/LATEST.txt", "dgb/zig-out/hearth/observations/latest.log"):
+        p = os.path.join(HEARTH, rel)
+        if os.path.exists(p):
+            L.append(f"{rel} (updated {ago(os.path.getmtime(p))}):")
+            L += ["  " + l for l in open(p, errors="replace").read()[:2500].splitlines()]
+        else:
+            L.append(f"{rel}: missing")
+    fails = sh("journalctl", "-u", "arcis-dgb", "--since", "-24h", "-o", "cat", "--no-pager", t=20)
+    L.append(f"FEED_FAIL mentions in 24h: {fails.count('FEED_FAIL')}")
+    return L
+
+
+def feed_improve():
+    L = [f"Improve queue snapshot {time.strftime('%Y-%m-%d %H:%M %Z')} (proposal-only; admin Approve & apply in coven)"]
+    try:
+        c = sqlite3.connect("file:/opt/coven/data/improve/improve.db?mode=ro", uri=True)
+        state = {r[0]: r[1] for r in c.execute("select id,state from proposal_state")}
+        jobs = c.execute("select status,count(*) from jobs group by status").fetchall()
+        ideas = c.execute("select status,count(*) from ideas group by status").fetchall()
+        recent = c.execute("select target,title,rolled_back,created from changelog order by created desc limit 5").fetchall()
+    except Exception as e:
+        state, jobs, ideas, recent = {}, [], [], []
+        L.append(f"improve.db unreadable: {e.__class__.__name__}")
+    pend = []
+    for f in sorted(glob.glob("/opt/coven/data/improve/proposals/*.json")):
+        try:
+            d = json.load(open(f))
+        except Exception:
+            continue
+        st = state.get(d.get("id"), "pending")
+        if st != "pending":
+            continue
+        ev = d.get("eval") or {}
+        g = d.get("guard") or {}
+        evs = ev.get("summary") or ev.get("score") or ev.get("status") or "-"
+        gs = g.get("status") if isinstance(g, dict) else g
+        L_ = (f"- {d.get('id')} kind={d.get('kind')} target={d.get('target')} tests_passed={d.get('tests_passed')} "
+              f"commit={'yes' if d.get('commit_sha') else 'no'} guard={gs or '-'} eval={str(evs)[:80]} age={ago(d.get('created'))}\n"
+              f"    title: {str(d.get('title'))[:140]}")
+        pend.append(L_)
+    L.append(f"Pending proposals: {len(pend)}")
+    L += pend
+    L.append("Jobs by status: " + ", ".join(f"{s}={n}" for s, n in jobs))
+    L.append("Member ideas by status: " + ", ".join(f"{s}={n}" for s, n in ideas))
+    L.append("Recent applies:")
+    L += [f"- {t} '{ti[:100]}' {'(rolled back)' if rb else ''} {ago(cr)}" for t, ti, rb, cr in recent]
+    q = glob.glob("/opt/coven/data/improve/queue/*")
+    L.append(f"Coder queue entries: {len(q)}")
+    # Nov 30 2026: apply health, so a refused/failed promote or a failed coder can't go unnoticed
+    L.append("Apply health (last 24h):")
+    pj = sh("journalctl", "-t", "coven-promote", "--since", "-24h", "-o", "cat", "--no-pager", t=20)
+    bad = [x for x in pj.splitlines() if re.search(r"refused|failed|rolling back", x)]
+    okl = [x for x in pj.splitlines() if x.startswith("installed ") or x.startswith("rolled back ")]
+    L.append(f"- promote installs ok: {len(okl)}; refused/failed: {len(bad)}" + (" <-- ALERT" if bad else ""))
+    L += [f"  ! {x[:220]}" for x in bad[-3:]]
+    try:
+        la = json.load(open("/opt/coven/data/improve/last-apply.json"))
+        L.append(f"- last Approve & apply: target={la.get('target')} ok={la.get('ok')} {ago(la.get('ts'))}"
+                 + (f" reason={str(la.get('error'))[:200]}" if not la.get('ok') else ""))
+    except Exception:
+        pass
+    cs = sh("systemctl", "show", "coven-improve-coder.service", "-p", "ActiveState", "-p", "Result")
+    L.append("- coder unit: " + " ".join(cs.split()) + (" <-- ALERT" if "ActiveState=failed" in cs else ""))
+    return L
+
+
+def newest(pattern):
+    fs = glob.glob(pattern)
+    if not fs:
+        return None
+    f = max(fs, key=os.path.getmtime)
+    return f, os.path.getmtime(f), os.path.getsize(f)
+
+
+def feed_backups():
+    L = [f"Backups snapshot {time.strftime('%Y-%m-%d %H:%M %Z')}"]
+    L += [timer_line(n) for n in ("arcis-backup", "arcis-hearth-snapshot", "arcis-mirror")]
+    for label, pat, max_age_h in (("nightly bundle", "/srv/arcispc/outbox/backups/arcis-backup-*.tar.zst.*[!6]", 26),
+                                  ("hearth snapshot", "/var/backups/arcis-hearth/*", 7),
+                                  ("promote backup", "/opt/coven-backups/promote/*", None)):
+        n = newest(pat)
+        if not n:
+            L.append(f"- {label}: none found")
+            continue
+        f, m, sz = n
+        stale = max_age_h and (NOW - m) > max_age_h * 3600
+        L.append(f"- {label}: {os.path.basename(f)} {sz//1048576} MiB, {ago(m)}{'  STALE' if stale else ''}")
+    sha = newest("/srv/arcispc/outbox/backups/*.sha256")
+    if sha:
+        f = sha[0][:-7]
+        ok = "missing bundle"
+        if os.path.exists(f):
+            want = open(sha[0]).read().split()[0]
+            got = sh("sha256sum", f, t=300).split()[:1]
+            ok = "OK" if got and got[0] == want else "MISMATCH"
+        L.append(f"- newest bundle checksum: {ok}")
+    st = os.statvfs("/srv")
+    L.append(f"/srv free: {st.f_bavail*st.f_frsize//2**30} GiB")
+    return L
+
+
+def feed_models():
+    L = [f"Models and feeds snapshot {time.strftime('%Y-%m-%d %H:%M %Z')}"]
+    code, body = http(8080, "/health")
+    L.append(f"engine /health: {code} {body[:400]}")
+    code, body = http(8080, "/v1/models", t=6)
+    try:
+        ids = [m.get("id") for m in json.loads(body).get("data", [])]
+    except Exception:
+        ids = []
+    L.append(f"engine /v1/models: {code} {', '.join(map(str, ids))}")
+    code, body = http(8150, "/health")
+    L.append(f"chatq /health: {code} {body[:300]}")
+    L.append("llama-server processes:")
+    for l in sh("ps", "-eo", "pid,rss,etime,args").splitlines():
+        if "llama-server" in l and "--alias" in l:
+            p = l.split()
+            alias = p[p.index("--alias") + 1] if "--alias" in p else "?"
+            port = p[p.index("--port") + 1] if "--port" in p else "?"
+            L.append(f"- {alias} :{port} rss {int(p[1])//1024} MiB up {p[2]}")
+    L.append(timer_line("arcis-mirror"))
+    man = newest("/srv/arcispc/outbox/mirror/*manifest*") or newest("/srv/arcis*/mirror/*manifest*")
+    L.append(f"mirror manifest: {os.path.basename(man[0]) + ' ' + ago(man[1]) if man else 'not found'}")
+    L.append(timer_line("arcis-feed-cache"))
+    return L
+
+
+def feed_handoff():
+    L = [f"Handoff/roadmap snapshot {time.strftime('%Y-%m-%d %H:%M %Z')}"]
+    for p in ("/opt/coven/handoff/HANDOFF.md", "/opt/coven/handoff/ROADMAP.md"):
+        if os.path.exists(p):
+            L.append(f"{p}: updated {ago(os.path.getmtime(p))}, {sum(1 for _ in open(p, errors='replace'))} lines")
+        else:
+            L.append(f"{p}: missing")
+    h = "/opt/coven/handoff/HANDOFF.md"
+    if os.path.exists(h):
+        txt = open(h, errors="replace").read()
+        L.append("Sections: " + " | ".join(re.findall(r"(?m)^## (.+)$", txt))[:1500])
+        gaps = re.findall(r"(?ms)^### (?:Gaps|Needs the owner|Pending Approve & apply)\n(.*?)(?=^#)", txt)
+        L.append(f"Open gap/owner/pending blocks: {len(gaps)}")
+        L += ["  " + l[:160] for l in "\n".join(gaps).splitlines() if l.strip().startswith(("-", "1", "2", "3"))][:25]
+    L.append("Repos (no remotes by design; nothing pushed):")
+    for d in sorted(glob.glob("/opt/arcis/arcis-bot*")) + ["/var/lib/coven-improve/coven"]:
+        if os.path.isdir(d):
+            br = sh("git", "-c", "safe.directory=*", "-C", d, "rev-parse", "--abbrev-ref", "HEAD")
+            dirty = len(sh("git", "-c", "safe.directory=*", "-C", d, "status", "--porcelain").splitlines())
+            last = sh("git", "-c", "safe.directory=*", "-C", d, "log", "-1", "--format=%h %cr %s")
+            L.append(f"- {d}: {br} dirty={dirty} last={last[:120]}")
+    return L
+
+
+FEEDS = {"ops-health": feed_health, "ops-desk": feed_desk, "ops-improve": feed_improve,
+         "ops-backups": feed_backups, "ops-models": feed_models, "ops-handoff": feed_handoff}
+
+
+def main():
+    pw = pwd.getpwnam("arcis-bot")
+    os.makedirs(OUT, mode=0o750, exist_ok=True)
+    os.chown(OUT, pw.pw_uid, pw.pw_gid)
+    for name, fn in FEEDS.items():
+        try:
+            lines = fn()
+        except Exception as e:
+            lines = [f"{name}: collector error {e.__class__.__name__}"]
+        txt = redact("\n".join(lines))[:12000] + "\n"
+        tmp = os.path.join(OUT, f".{name}.tmp")
+        with open(tmp, "w") as f:
+            f.write(txt)
+        os.chmod(tmp, 0o600)
+        os.chown(tmp, pw.pw_uid, pw.pw_gid)
+        os.replace(tmp, os.path.join(OUT, name + ".txt"))
+    print("arcis-ops-feeds wrote", ", ".join(FEEDS))
+
+
+if __name__ == "__main__":
+    main()

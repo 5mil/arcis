@@ -1,0 +1,161 @@
+# Caddyfile.proposed13 = proposed12 (member home at /home/, not yet applied; live is still proposed11)
+#   + /trading -> /trading/ (308) and /trading/ /trading/* on the members-only gate (forward_auth to coven
+#     introspect, 4xx/5xx -> 302 /coven/?next=<path>). Existing trading URLs (/portfolios.html, /, /live.html,
+#     etc.) are unchanged.
+# Everything else is byte-for-byte proposed12.
+#
+# As root on the old VPS (NOT applied by the bot). This is the single Caddy step for the member home
+# and the Trading hub: apply this before publishing /var/www/arcis/home/ or /var/www/arcis/trading/
+# so those pages are never public:
+#   sudo cp /etc/caddy/Caddyfile /etc/caddy/Caddyfile.bak-pre13-$(date +%s)
+#   sudo cp /opt/arcis/engine/Caddyfile.proposed13 /etc/caddy/Caddyfile
+#   sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile && sudo systemctl reload caddy
+# Rollback to proposed11 (live today: members-only house pages, return-to, analyze; no /home/ or /trading/ gate):
+#   sudo cp /opt/arcis/engine/Caddyfile.proposed11 /etc/caddy/Caddyfile
+#   sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile && sudo systemctl reload caddy
+# Rollback to proposed12 (home gated, trading not) only if you already applied 12:
+#   sudo cp /opt/arcis/engine/Caddyfile.proposed12 /etc/caddy/Caddyfile
+#   sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile && sudo systemctl reload caddy
+#
+# (Proposed12 and older headers: see those files in the repo and in /opt/arcis/engine/.)
+fizz.beer, www.fizz.beer {
+	@bare host fizz.beer
+	redir @bare https://www.fizz.beer{uri} 308
+	root * /var/www/arcis
+	encode gzip
+	header {
+		-Server
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+	}
+	@not_melos not path /melos /melos/* /coven /coven/*
+	header @not_melos Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://cdn.discordapp.com; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
+	@dev path /auth/dev-login
+	handle @dev {
+		respond 404
+	}
+	@melos_public {
+		path /api/melos/pedals /api/melos/pedals/submit /api/melos/live/modulate
+	}
+	handle @melos_public {
+		request_body {
+			max_size 2KB
+		}
+		reverse_proxy 127.0.0.1:18080 {
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 10s
+			}
+		}
+	}
+	# Auth + performer routes. The engine (not Caddy) enforces a session cookie
+	# or MELOS_PERFORMER_TOKEN. Do not apply until `performers.sh init` has
+	# created accounts; without a hash file the engine would leave these
+	# routes open on loopback (and therefore to anyone once proxied).
+	@melos_auth {
+		path /api/melos/auth /api/melos/auth/*
+	}
+	handle @melos_auth {
+		request_body {
+			max_size 2KB
+		}
+		reverse_proxy 127.0.0.1:18080 {
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 20s
+			}
+		}
+	}
+	@melos_performer {
+		path /api/melos/generate /api/melos/analyze /api/melos/live/step /api/melos/pedals/approve /api/melos/pedals/activate /api/melos/pedals/reject /api/melos/pedals/deactivate
+	}
+	handle @melos_performer {
+		request_body {
+			max_size 8KB
+		}
+		reverse_proxy 127.0.0.1:18080 {
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 20s
+			}
+		}
+	}
+	handle /api/melos/* {
+		respond 404
+	}
+	# Coven admin console (new VPS via tunnel). Auth, CSRF, lockout and CSP are enforced upstream.
+	@coven path /coven /coven/*
+	handle @coven {
+		request_body {
+			max_size 1MB
+		}
+		reverse_proxy 127.0.0.1:18090 {
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 200s
+			}
+		}
+	}
+	@community path /api/* /auth/*
+	handle @community {
+		request_body {
+			max_size 2KB
+		}
+		reverse_proxy 127.0.0.1:8765 {
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 20s
+			}
+		}
+	}
+	@melos_exact path /melos
+	redir @melos_exact /melos/ 308
+	@home_exact path /home
+	redir @home_exact /home/ 308
+	@trading_exact path /trading
+	redir @trading_exact /trading/ 308
+	handle /melos/* {
+		# Lamp Room: React style= attributes, Kick embed, self-hosted fonts.
+		# Scripts are external files only. Site-wide CSP is not loosened.
+		header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-src https://player.kick.com; form-action 'none'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
+		@webmanifest path *.webmanifest
+		header @webmanifest Content-Type application/manifest+json
+		try_files {path} /melos/index.html
+		file_server
+	}
+	# Members-only house pages (coven SSO). Order matters: this block sits before the catch-all file_server.
+	@members_only path / /index.html /live.html /health.html /analytics.html /research.html /about.html /arcis /arcis/* /run/* /data/* /home/ /home/* /trading/ /trading/*
+	handle @members_only {
+		route {
+			forward_auth 127.0.0.1:18090 {
+				uri /coven/api/sso/introspect
+				transport http {
+					dial_timeout 3s
+					response_header_timeout 5s
+				}
+				@denied status 4xx 5xx
+				handle_response @denied {
+					header Cache-Control "no-store"
+					redir * /coven/?next={http.request.orig_uri.path} 302
+				}
+			}
+			header Cache-Control "private, no-cache"
+			file_server
+		}
+	}
+	handle {
+		file_server
+	}
+	log {
+		output file /var/log/caddy/access.log
+		# OAuth callback query strings contain short-lived authorization codes.
+		# Do not record auth/API requests or identifying session-related headers.
+	}
+	@private path /auth/* /api/* /coven/api/*
+	skip_log @private
+}

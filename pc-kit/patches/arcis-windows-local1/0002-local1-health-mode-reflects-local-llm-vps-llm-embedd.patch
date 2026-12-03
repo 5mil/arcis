@@ -1,0 +1,48 @@
+From d72978bdf23c80f8f4dadae09bcb1039deea1681 Mon Sep 17 00:00:00 2001
+From: Goji <goji@localhost>
+Date: Tue, 24 Nov 2026 10:01:07 -0500
+Subject: [PATCH 2/2] local1: /health mode reflects local-llm / vps-llm /
+ embedded
+
+---
+ internal/host/host.go |  2 +-
+ internal/host/llm.go  | 13 +++++++++++++
+ 2 files changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/internal/host/host.go b/internal/host/host.go
+index 20dcfc1..9bbbe07 100644
+--- a/internal/host/host.go
++++ b/internal/host/host.go
+@@ -132,7 +132,7 @@ func (h *Host) route(w http.ResponseWriter, r *http.Request) {
+ 				break
+ 			}
+ 		}
+-		writeJSON(w, 200, map[string]any{"status": "ok", "model_loaded": loaded, "models": len(models), "light_weights": true, "mode": "embedded", "tier": h.tier, "platform": "arcis.exe", "llm": LLMStatus()})
++		writeJSON(w, 200, map[string]any{"status": "ok", "model_loaded": loaded, "models": len(models), "light_weights": true, "mode": healthMode(), "tier": h.tier, "platform": "arcis.exe", "llm": LLMStatus()})
+ 		return
+ 	}
+ 	body := map[string]any{}
+diff --git a/internal/host/llm.go b/internal/host/llm.go
+index 8985c7e..5be2898 100644
+--- a/internal/host/llm.go
++++ b/internal/host/llm.go
+@@ -144,3 +144,16 @@ func (h *Host) llmReply(prompt string) (text, mode, base string, ok bool) {
+ 	}
+ 	return "", "", "", false
+ }
++
++// healthMode is what the window's status line shows: local-llm, vps-llm, or embedded.
++func healthMode() string {
++	for i, b := range llmEndpoints() {
++		if llmUp(b) {
++			if i == 0 {
++				return "local-llm"
++			}
++			return "vps-llm"
++		}
++	}
++	return "embedded"
++}
+-- 
+2.47.3
+

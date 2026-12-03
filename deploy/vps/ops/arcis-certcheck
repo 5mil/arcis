@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""arcis-certcheck — daily TLS expiry check for www.fizz.beer (and optional extras).
+
+Local-first, online-integrated: if the network is down, exit 0 and record a skip
+(alert only after 2 consecutive fetch failures). Alerts go to the hearth inbox
+(kind "alert") when a cert has fewer than 21 days left, or is already expired.
+Never prints or touches keys. Config (optional, root 644): /etc/arcis-ops/certcheck.json
+  {"hosts": ["www.fizz.beer"], "warn_days": 21}
+"""
+import json, os, pwd, socket, ssl, sys, time
+from datetime import datetime, timezone
+
+STATE = "/var/lib/arcis-ops/certcheck.json"
+INBOX = "/var/lib/arcis/inbox"
+CONF = "/etc/arcis-ops/certcheck.json"
+DEFAULT_HOSTS = ["www.fizz.beer"]
+WARN_DAYS = 21
+
+
+def log(msg):
+    print("arcis-certcheck: " + msg, flush=True)
+    try:
+        import subprocess
+        subprocess.run(["logger", "-t", "arcis-certcheck", "--", msg], timeout=5)
+    except Exception:
+        pass
+
+
+def conf():
+    hosts, warn = list(DEFAULT_HOSTS), WARN_DAYS
+    try:
+        st = os.stat(CONF)
+        if st.st_uid == 0 and not (st.st_mode & 0o022):
+            c = json.load(open(CONF))
+            if isinstance(c.get("hosts"), list) and c["hosts"]:
+                hosts = [str(h) for h in c["hosts"] if isinstance(h, str)]
+            if isinstance(c.get("warn_days"), (int, float)) and c["warn_days"] > 0:
+                warn = float(c["warn_days"])
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log(f"config ignored: {e}")
+    return hosts, warn
+
+
+def load_state():
+    try:
+        return json.load(open(STATE))
+    except Exception:
+        return {"fails": {}}
+
+
+def save_state(st):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=1)
+    os.replace(tmp, STATE)
+
+
+def alert(text):
+    log("ALERT " + text)
+    try:
+        if not os.path.isdir(INBOX):
+            return
+        ms = int(time.time() * 1000)
+        p = os.path.join(INBOX, f"{ms}-certcheck.json")
+        body = json.dumps({"t": ms, "routine": "certcheck", "kind": "alert", "text": text[:2000],
+                           "token": None, "expires": 0})
+        fd = os.open(p + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(body)
+        try:
+            u = pwd.getpwnam("arcis-bot")
+            os.chown(p + ".tmp", u.pw_uid, u.pw_gid)
+        except KeyError:
+            pass
+        os.replace(p + ".tmp", p)
+    except Exception as e:
+        log(f"inbox write failed: {e.__class__.__name__}")
+
+
+def days_left(host):
+    ctx = ssl.create_default_context()
+    with socket.create_connection((host, 443), timeout=10) as sock:
+        with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+            not_after = ssock.getpeercert().get("notAfter")
+    exp = datetime.strptime(not_after, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+    return (exp - datetime.now(timezone.utc)).total_seconds() / 86400, exp.strftime("%Y-%m-%d")
+
+
+def main():
+    hosts, warn = conf()
+    st = load_state()
+    fails = st.setdefault("fails", {})
+    results = {}
+    worst = None
+    for host in hosts:
+        try:
+            days, exp = days_left(host)
+            fails[host] = 0
+            results[host] = {"days": round(days, 2), "expires": exp}
+            log(f"{host} expires {exp} ({days:.1f} days left)")
+            if days < 0:
+                alert(f"TLS cert for {host} EXPIRED on {exp}. HTTPS may already be failing. Renew on the old VPS Caddy (no sudo there — use the command file in Improve if one was written).")
+            elif days < warn:
+                alert(f"TLS cert for {host} expires in {days:.0f} days ({exp}). Caddy should auto-renew; if it does not, renew on the old VPS. Threshold {warn:.0f} days.")
+            if worst is None or days < worst:
+                worst = days
+        except Exception as e:
+            fails[host] = int(fails.get(host, 0)) + 1
+            results[host] = {"error": type(e).__name__}
+            log(f"{host} fetch failed ({type(e).__name__}); consecutive={fails[host]}")
+            if fails[host] >= 2:
+                alert(f"Could not check the TLS cert for {host} ({type(e).__name__}) on {fails[host]} consecutive daily runs. Will retry tomorrow.")
+    st["last_run"] = time.time()
+    st["results"] = results
+    save_state(st)
+    return 0
+
+
+if __name__ == "__main__":
+    if os.geteuid() != 0:
+        sys.exit("run as root")
+    sys.exit(main())

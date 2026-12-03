@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Arcis TLS cert expiry check (10:15 America/New_York)
+
+[Timer]
+OnCalendar=*-*-* 10:15:00 America/New_York
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

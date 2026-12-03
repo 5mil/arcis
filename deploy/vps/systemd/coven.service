@@ -1,0 +1,36 @@
+[Unit]
+Description=Coven admin console (127.0.0.1:8070; public only via fizz.beer/coven through the SSH tunnel)
+After=network.target arcis-engine.service
+
+[Service]
+Type=simple
+User=coven
+Group=coven
+Environment=COVEN_ROOT=/opt/coven COVEN_PORT=8070
+ExecStart=/opt/coven/bin/coven serve
+Restart=always
+RestartSec=3
+UMask=0077
+Nice=0
+MemoryMax=512M
+TasksMax=256
+LimitNOFILE=4096
+# sudo (allowlisted systemctl/performers/tail only) needs setuid, so NoNewPrivileges stays off;
+# the rest of the sandbox still applies.
+ProtectSystem=strict
+ReadWritePaths=/opt/coven/secrets /opt/coven/data /opt/coven/state
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+IPAddressAllow=localhost
+IPAddressDeny=any
+LockPersonality=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

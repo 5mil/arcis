@@ -1,0 +1,32 @@
+[Unit]
+Description=Coven Arcis bot chat backend (127.0.0.1:8072; reached only through coven auth + CSRF)
+After=network.target coven.service
+
+[Service]
+Type=simple
+User=coven
+Group=coven
+Environment=COVEN_ROOT=/opt/coven
+ExecStart=/usr/bin/python3 /opt/coven/bin/coven-bot.py
+Restart=always
+RestartSec=5
+Nice=8
+MemoryMax=1G
+UMask=0077
+# NoNewPrivileges intentionally NOT set: starting a chat model uses coven's narrow sudoers allowlist
+# (systemctl start llama@<catalog instance> only), and only when it fits the running-model budget.
+ProtectSystem=strict
+ReadWritePaths=/opt/coven/data
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressAllow=localhost
+IPAddressDeny=any
+LockPersonality=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

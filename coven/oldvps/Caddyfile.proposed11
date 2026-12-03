@@ -1,0 +1,176 @@
+# Caddyfile.proposed11 = proposed10 (members-only house pages, NOT yet applied; live is still proposed9)
+#   + SSO phase 3: /api/melos/analyze is proxied with the performer routes. The engine itself decides who may use
+#     generate/analyze: a Melos performer (session or MELOS_PERFORMER_TOKEN) or a signed-in coven member
+#     (__Host-coven_sso + trusted Origin, generate rate-limited 30/h per member). Pedal moderation and live/step
+#     stay performer-only in the engine. The performer token is never sent to members.
+#   + SSO phase 4: the members-only gate sends visitors to /coven/?next=<original path> so they return to the page
+#     they asked for after signing in. Only the path is passed (no query); the coven login page follows it only if
+#     it is a same-origin path on the fixed allowlist (www/app.js safeNext), so there is no open redirect.
+# Everything else is byte-for-byte proposed10.
+#
+# As root on OLD_VPS (NOT applied by the bot):
+#   sudo cp /etc/caddy/Caddyfile /etc/caddy/Caddyfile.bak-pre11-$(date +%s)
+#   sudo cp /opt/arcis/engine/Caddyfile.proposed11 /etc/caddy/Caddyfile
+#   sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile && sudo systemctl reload caddy
+# Rollback to proposed10 (gate without return-to, analyze 404 at Caddy):
+#   sudo cp /opt/arcis/engine/Caddyfile.proposed10 /etc/caddy/Caddyfile
+#   sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile && sudo systemctl reload caddy
+# Rollback to proposed9 (everything public again, as live today):
+#   sudo cp /opt/arcis/engine/Caddyfile.proposed9 /etc/caddy/Caddyfile
+#   sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile && sudo systemctl reload caddy
+#
+# Proposed10 header follows for reference.
+#  | Caddyfile.proposed10 = proposed9 (live as of 2026-11-19) + MEMBERS-ONLY house pages (owner decision t290:
+#  | paper desks, live, health, analytics, research, about, /arcis/ demo, /run/*, /data/*).
+#  | Gate: Caddy forward_auth -> coven introspect over the existing tunnel (127.0.0.1:18090 -> new VPS :8070,
+#  | GET /coven/api/sso/introspect). The browser's __Host-coven_sso cookie (set by a full coven sign-in, 12 h) is
+#  | forwarded; coven answers 200 for a valid, unrevoked member/admin token, 401 otherwise. On 401 the visitor is
+#  | redirected to the coven sign-in at /coven/. Nothing else changes: portfolios, recipes, Melos, /api/*, /auth/*
+#  | (Discord OAuth), /coven/*, /assets/*, robots.txt and 404.html stay exactly as in proposed9.
+#  | If the tunnel/coven is down, gated pages fail CLOSED (502/redirect); public routes are unaffected.
+#  |
+#  | As root on OLD_VPS (NOT applied by the bot):
+#  |   sudo cp /etc/caddy/Caddyfile /etc/caddy/Caddyfile.bak-pre10-$(date +%s)
+#  |   sudo cp /opt/arcis/engine/Caddyfile.proposed10 /etc/caddy/Caddyfile
+#  |   sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile && sudo systemctl reload caddy
+#  | Rollback (back to proposed9, everything public again):
+#  |   sudo cp /opt/arcis/engine/Caddyfile.proposed9 /etc/caddy/Caddyfile
+#  |   sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile && sudo systemctl reload caddy
+
+fizz.beer, www.fizz.beer {
+	@bare host fizz.beer
+	redir @bare https://www.fizz.beer{uri} 308
+	root * /var/www/arcis
+	encode gzip
+	header {
+		-Server
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+	}
+	@not_melos not path /melos /melos/* /coven /coven/*
+	header @not_melos Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://cdn.discordapp.com; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
+	@dev path /auth/dev-login
+	handle @dev {
+		respond 404
+	}
+	@melos_public {
+		path /api/melos/pedals /api/melos/pedals/submit /api/melos/live/modulate
+	}
+	handle @melos_public {
+		request_body {
+			max_size 2KB
+		}
+		reverse_proxy 127.0.0.1:18080 {
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 10s
+			}
+		}
+	}
+	# Auth + performer routes. The engine (not Caddy) enforces a session cookie
+	# or MELOS_PERFORMER_TOKEN. Do not apply until `performers.sh init` has
+	# created accounts; without a hash file the engine would leave these
+	# routes open on loopback (and therefore to anyone once proxied).
+	@melos_auth {
+		path /api/melos/auth /api/melos/auth/*
+	}
+	handle @melos_auth {
+		request_body {
+			max_size 2KB
+		}
+		reverse_proxy 127.0.0.1:18080 {
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 20s
+			}
+		}
+	}
+	@melos_performer {
+		path /api/melos/generate /api/melos/analyze /api/melos/live/step /api/melos/pedals/approve /api/melos/pedals/activate /api/melos/pedals/reject /api/melos/pedals/deactivate
+	}
+	handle @melos_performer {
+		request_body {
+			max_size 8KB
+		}
+		reverse_proxy 127.0.0.1:18080 {
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 20s
+			}
+		}
+	}
+	handle /api/melos/* {
+		respond 404
+	}
+	# Coven admin console (new VPS via tunnel). Auth, CSRF, lockout and CSP are enforced upstream.
+	@coven path /coven /coven/*
+	handle @coven {
+		request_body {
+			max_size 1MB
+		}
+		reverse_proxy 127.0.0.1:18090 {
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 200s
+			}
+		}
+	}
+	@community path /api/* /auth/*
+	handle @community {
+		request_body {
+			max_size 2KB
+		}
+		reverse_proxy 127.0.0.1:8765 {
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 20s
+			}
+		}
+	}
+	@melos_exact path /melos
+	redir @melos_exact /melos/ 308
+	handle /melos/* {
+		# Lamp Room: React style= attributes, Kick embed, self-hosted fonts.
+		# Scripts are external files only. Site-wide CSP is not loosened.
+		header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-src https://player.kick.com; form-action 'none'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
+		@webmanifest path *.webmanifest
+		header @webmanifest Content-Type application/manifest+json
+		try_files {path} /melos/index.html
+		file_server
+	}
+	# Members-only house pages (coven SSO). Order matters: this block sits before the catch-all file_server.
+	@members_only path / /index.html /live.html /health.html /analytics.html /research.html /about.html /arcis /arcis/* /run/* /data/*
+	handle @members_only {
+		route {
+			forward_auth 127.0.0.1:18090 {
+				uri /coven/api/sso/introspect
+				transport http {
+					dial_timeout 3s
+					response_header_timeout 5s
+				}
+				@denied status 4xx 5xx
+				handle_response @denied {
+					header Cache-Control "no-store"
+					redir * /coven/?next={http.request.orig_uri.path} 302
+				}
+			}
+			header Cache-Control "private, no-cache"
+			file_server
+		}
+	}
+	handle {
+		file_server
+	}
+	log {
+		output file /var/log/caddy/access.log
+		# OAuth callback query strings contain short-lived authorization codes.
+		# Do not record auth/API requests or identifying session-related headers.
+	}
+	@private path /auth/* /api/* /coven/api/*
+	skip_log @private
+}

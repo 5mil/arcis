@@ -1,0 +1,13 @@
+[Unit]
+Description=Arcis improve-loop alert (refused/failed promote, coder failure, leaked sandbox) -> hearth inbox + owner DM
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/arcis-ops/bin/arcis-improve-alert
+Nice=10
+ProtectHome=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/arcis-ops /var/lib/arcis/inbox
+IPAddressDeny=any

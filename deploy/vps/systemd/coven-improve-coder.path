@@ -1,0 +1,8 @@
+[Unit]
+Description=Trigger coven-improve coder worker when an admin-confirmed job enters queue/
+
+[Path]
+DirectoryNotEmpty=/opt/coven/data/improve/queue
+
+[Install]
+WantedBy=multi-user.target

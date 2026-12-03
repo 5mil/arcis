@@ -1,0 +1,18 @@
+[Unit]
+Description=Coven: pull the paper-only snapshot from the old VPS (forced-command read-only key)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=coven
+Group=coven
+ExecStart=/opt/coven/bin/coven-pull.sh
+TimeoutStartSec=90
+Nice=10
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/coven/state
+ProtectHome=yes
+PrivateTmp=yes

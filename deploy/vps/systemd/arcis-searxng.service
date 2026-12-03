@@ -1,0 +1,33 @@
+# Track C (item 12): self-hosted SearXNG for Arcis web search. 127.0.0.1:8141 only.
+# Outbound HTTPS is allowed (it queries public search engines); no inbound beyond loopback.
+[Unit]
+Description=SearXNG metasearch for Arcis (127.0.0.1:8141, loopback only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=searxng
+Group=searxng
+EnvironmentFile=/etc/searxng/env
+Environment=SEARXNG_SETTINGS_PATH=/etc/searxng/settings.yml
+WorkingDirectory=/opt/searxng/src
+ExecStart=/opt/searxng/venv/bin/granian --interface wsgi --host 127.0.0.1 --port 8141 --workers 1 --blocking-threads 4 searx.webapp:app
+Restart=on-failure
+RestartSec=5
+MemoryMax=600M
+Nice=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/searxng
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

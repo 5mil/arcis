@@ -1,0 +1,11 @@
+[Unit]
+Description=Re-check promote-guard status when proposals change
+
+[Path]
+PathChanged=/opt/coven/data/improve/proposals
+PathChanged=/opt/coven-backups/promote/INSTALLED_www
+PathChanged=/opt/coven-backups/promote/INSTALLED_engine
+Unit=arcis-eval-guard.service
+
+[Install]
+WantedBy=paths.target

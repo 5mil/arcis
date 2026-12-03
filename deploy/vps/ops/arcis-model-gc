@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""arcis-model-gc — remove only explicitly listed leftover GGUFs.
+
+Never deletes a file that is in /opt/llama/models/catalog.json, currently
+mapped by a running process, or not listed in /etc/arcis-ops/model-gc.list
+(one basename per line, comments with #). No timer auto-runs this.
+Usage: arcis-model-gc [list|run]
+"""
+import json, os, re, sys, time
+from pathlib import Path
+
+MODELS = Path("/opt/llama/models")
+CATALOG = MODELS / "catalog.json"
+LIST = Path("/etc/arcis-ops/model-gc.list")
+
+
+def log(msg):
+    print("arcis-model-gc: " + msg, flush=True)
+    try:
+        import subprocess
+        subprocess.run(["logger", "-t", "arcis-model-gc", "--", msg], timeout=5)
+    except Exception:
+        pass
+
+
+def catalog_files():
+    names = set()
+    if not CATALOG.is_file():
+        return names
+    blob = CATALOG.read_text(errors="replace")
+    for m in re.findall(r"[\w.+-]+\.gguf", blob, re.I):
+        names.add(m)
+    try:
+        data = json.loads(blob)
+    except Exception:
+        return names
+    def walk(o):
+        if isinstance(o, dict):
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+        elif isinstance(o, str) and o.lower().endswith(".gguf"):
+            names.add(os.path.basename(o))
+    walk(data)
+    return names
+
+
+def listed():
+    if not LIST.is_file():
+        return []
+    out = []
+    for line in LIST.read_text().splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if "/" in line or ".." in line:
+            log(f"ignored unsafe list entry: {line}")
+            continue
+        if not line.endswith(".gguf"):
+            log(f"ignored non-gguf list entry: {line}")
+            continue
+        out.append(line)
+    return out
+
+
+def mapped_basenames():
+    found = set()
+    proc = Path("/proc")
+    for maps in proc.glob("*/maps"):
+        try:
+            text = maps.read_text(errors="replace")
+        except (OSError, PermissionError):
+            continue
+        for line in text.splitlines():
+            if "/opt/llama/models/" in line and line.endswith(".gguf"):
+                found.add(os.path.basename(line.split()[-1]))
+    # also command lines
+    for cmd in proc.glob("*/cmdline"):
+        try:
+            text = cmd.read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        except (OSError, PermissionError):
+            continue
+        for tok in text.split():
+            if tok.startswith("/opt/llama/models/") and tok.endswith(".gguf"):
+                found.add(os.path.basename(tok))
+    return found
+
+
+def plan():
+    cat, mapped, rows = catalog_files(), mapped_basenames(), []
+    for name in listed():
+        path = MODELS / name
+        reason = "ok-to-remove"
+        if not path.is_file():
+            reason = "missing"
+        elif name in cat:
+            reason = "in-catalog"
+        elif name in mapped:
+            reason = "in-use"
+        rows.append((name, path, path.stat().st_size if path.is_file() else 0, reason))
+    return rows
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "list"
+    if cmd not in ("list", "run"):
+        print("usage: arcis-model-gc [list|run]", file=sys.stderr)
+        return 2
+    if cmd == "run" and os.geteuid() != 0:
+        print("run as root", file=sys.stderr)
+        return 1
+    rows = plan()
+    if not rows:
+        print("nothing listed in", LIST)
+        return 0
+    removed = 0
+    for name, path, size, reason in rows:
+        print(f"{reason:12}  {size/2**30:6.1f}G  {name}")
+        if cmd == "run" and reason == "ok-to-remove":
+            path.unlink()
+            log(f"removed {name} ({size/2**30:.1f}G)")
+            removed += 1
+    if cmd == "run":
+        log(f"removed {removed} file(s)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

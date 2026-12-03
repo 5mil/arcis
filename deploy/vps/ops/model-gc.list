@@ -1,0 +1,4 @@
+# Leftover candidate GGUFs that lost a bake-off and are not in catalog.json.
+# arcis-model-gc will only delete names listed here, and only if unused and uncatalogued.
+LFM2.5-24B-A2B-Q4_K_M.gguf
+gemma-4-26B_q4_0-it.gguf

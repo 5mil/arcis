@@ -1,0 +1,12 @@
+.imp-tabs{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 12px}
+.imp-tabs button.on{background:var(--pn2);border-color:var(--vi);color:var(--fg)}
+.imp-list{display:flex;flex-direction:column;gap:10px;margin:8px 0}
+.imp-card{border:1px solid var(--line,#2c3244);background:var(--pn2,#161b26);border-radius:10px;padding:12px}
+.imp-head{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:6px}
+.imp-meta{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:12.5px}
+.imp-pre{max-height:280px;overflow:auto;font-size:12px;margin:6px 0}
+.imp-form{display:flex;flex-direction:column;gap:8px;max-width:760px}
+.imp-form textarea{min-height:96px}
+.imp-notice{border:1px solid #2e6b4f;border-left:4px solid var(--pos,#4cd98c);background:#12281e;border-radius:8px;padding:10px 12px;margin:8px 0;display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between}
+.imp-credit{color:#bfe6ff;font-size:13px;margin:4px 0}
+.imp-input-wide{min-width:20em}

@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""arcis-doctor — one-shot local status of Arcis, Arcis Bot, and the VPS.
+
+Read-only. No restarts, no promotes, no secrets printed. Safe for goji (some
+paths need root; the script says so and still prints what it can).
+Usage: arcis-doctor [-q] [--json]
+"""
+import argparse, glob, json, os, shutil, socket, ssl, subprocess, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+
+UNITS = [
+    "coven.service", "coven-bot.service", "coven-research.service",
+    "arcis-engine.service", "arcis-bot.service", "arcis-chatq.service",
+    "arcis-openai-gateway.service", "arcis-kb.service",
+    "arcis-discord-bridge.service", "arcis-tools.service", "arcis-webpush.service",
+    "whisper-server.service",
+]
+TIMERS = [
+    "arcis-watchdog.timer", "arcis-backup.timer", "arcis-hearth-snapshot.timer",
+    "arcis-improve-alert.timer", "arcis-certcheck.timer",
+    "coven-improve.timer", "coven-improve-coder-retry.timer",
+    "arcis-mirror.timer", "logrotate.timer",
+]
+PROBES = [
+    ("coven", "http://127.0.0.1:8070/coven/healthz"),
+    ("coven-bot", "http://127.0.0.1:8072/health"),
+    ("engine", "http://127.0.0.1:8080/health"),
+    ("arcis-bot", "http://127.0.0.1:8130/health"),
+    ("gateway", "http://127.0.0.1:8140/health"),
+    ("chatq", "http://127.0.0.1:8150/health"),
+    ("kb", "http://127.0.0.1:8160/health"),
+]
+
+
+def sh(*a, t=15):
+    try:
+        r = subprocess.run(a, capture_output=True, text=True, timeout=t)
+        return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+    except Exception as e:
+        return 1, "", type(e).__name__
+
+
+def show(unit):
+    rc, out, _ = sh("systemctl", "show", unit, "--no-pager",
+                    "-p", "ActiveState", "-p", "SubState", "-p", "UnitFileState",
+                    "-p", "Result", "-p", "LastTriggerUSec")
+    d = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+    return d
+
+
+def probe(url, t=3):
+    import urllib.request, urllib.error
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "arcis-doctor"}), timeout=t) as r:
+            return r.status, time.time() - t0
+    except urllib.error.HTTPError as e:
+        return e.code, time.time() - t0
+    except Exception as e:
+        return type(e).__name__, time.time() - t0
+
+
+def newest(pattern):
+    files = [p for p in glob.glob(pattern) if os.path.isfile(p)]
+    if not files:
+        return None, None
+    p = max(files, key=os.path.getmtime)
+    return p, time.time() - os.path.getmtime(p)
+
+
+def age_h(sec):
+    if sec is None:
+        return "missing"
+    if sec < 90:
+        return f"{sec:.0f}s"
+    if sec < 3600:
+        return f"{sec/60:.0f}m"
+    return f"{sec/3600:.1f}h"
+
+
+def cert_days(host="www.fizz.beer"):
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection((host, 443), timeout=8) as sock:
+            with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                not_after = ssock.getpeercert().get("notAfter")
+        exp = datetime.strptime(not_after, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+        return (exp - datetime.now(timezone.utc)).total_seconds() / 86400, exp.isoformat()
+    except Exception as e:
+        return None, type(e).__name__
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("-q", "--quiet", action="store_true", help="only print problems")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args()
+    problems = []
+    out = {"t": time.time(), "host": os.uname().nodename, "problems": [], "units": {}, "timers": {}, "probes": {}}
+
+    # units
+    for u in UNITS:
+        d = show(u)
+        st = d.get("ActiveState", "?")
+        out["units"][u] = d
+        if st not in ("active",):
+            problems.append(f"{u} is {st} ({d.get('SubState','')})")
+
+    # llama instances: report enabled/active only
+    rc, lst, _ = sh("systemctl", "list-units", "llama@*", "--all", "--plain", "--no-legend", "--no-pager")
+    llama = []
+    for line in lst.splitlines():
+        name = line.split()[0] if line.split() else ""
+        if name.endswith(".service"):
+            d = show(name)
+            llama.append((name, d.get("ActiveState"), d.get("UnitFileState")))
+            out["units"][name] = d
+    out["llama"] = llama
+
+    # failed
+    rc, failed, _ = sh("systemctl", "list-units", "--failed", "--plain", "--no-legend", "--no-pager")
+    failed_names = [l.split()[0] for l in failed.splitlines() if l.split()]
+    out["failed"] = failed_names
+    for n in failed_names:
+        problems.append(f"FAILED {n}")
+
+    # timers
+    for u in TIMERS:
+        d = show(u)
+        out["timers"][u] = d
+        st = d.get("ActiveState", "?")
+        if st not in ("active", "inactive") and "not-found" not in st:
+            # timers should be active (waiting)
+            if d.get("LoadState") != "not-found" and st != "active":
+                problems.append(f"timer {u} is {st}")
+        elif d.get("LoadState") == "not-found" or d.get("UnitFileState") in ("not-found", "disabled", ""):
+            # missing optional
+            if u in ("arcis-certcheck.timer", "coven-improve-coder-retry.timer") and d.get("ActiveState") in (None, "inactive") and not d.get("UnitFileState"):
+                problems.append(f"timer {u} not installed")
+
+    # probes
+    for name, url in PROBES:
+        code, dt = probe(url)
+        out["probes"][name] = {"url": url, "code": code, "s": round(dt, 3)}
+        ok = code == 200 or (name == "coven-bot" and isinstance(code, int))
+        if not ok:
+            problems.append(f"{name} {url} -> {code}")
+
+    # resources
+    mi = {}
+    for line in open("/proc/meminfo"):
+        k, v, *rest = line.split()
+        mi[k.rstrip(":")] = int(v)
+    mem_avail = mi.get("MemAvailable", 0) / 1048576
+    disk = os.statvfs("/")
+    disk_free = disk.f_bavail * disk.f_frsize / 2**30
+    out["mem_available_gb"] = round(mem_avail, 2)
+    out["disk_free_gb"] = round(disk_free, 1)
+    if mem_avail < 2:
+        problems.append(f"low RAM: {mem_avail:.1f} GiB available")
+    if disk_free < 20:
+        problems.append(f"low disk: {disk_free:.0f} GiB free")
+
+    # backups
+    bp, bage = newest("/srv/arcispc/outbox/backups/arcis-backup-*.tar.zst.enc");
+    if bp is None:
+        bp, bage = newest("/srv/arcispc/outbox/backups/arcis-backup-*.tar.zst.age")
+    hp, hage = newest("/var/backups/arcis-hearth/*.arcis-hearth")
+    out["backup"] = {"path": os.path.basename(bp) if bp else None, "age_s": bage}
+    out["hearth_snapshot"] = {"path": os.path.basename(hp) if hp else None, "age_s": hage}
+    if bage is None:
+        problems.append("no nightly backup bundle")
+    elif bage > 36 * 3600:
+        problems.append(f"nightly backup stale ({age_h(bage)})")
+    if hage is None:
+        problems.append("no hearth snapshot")
+    elif hage > 8 * 3600:
+        problems.append(f"hearth snapshot stale ({age_h(hage)})")
+
+    # improve queue / coder
+    qdir = "/opt/coven/data/improve/queue"
+    try:
+        jobs = sorted(os.path.basename(p) for p in glob.glob(qdir + "/job-*.json"))
+    except PermissionError:
+        jobs = ["<permission denied — re-run as root>"]
+    out["improve_queue"] = jobs
+    d = show("coven-improve-coder.path")
+    out["coder_path"] = d
+    if d.get("ActiveState") == "failed":
+        problems.append("coven-improve-coder.path is failed (coder will not start on new jobs)")
+    d = show("coven-improve-coder.service")
+    out["coder_service"] = d
+    if d.get("ActiveState") == "failed":
+        problems.append("coven-improve-coder.service is failed")
+
+    # listen policy
+    rc, ssout, _ = sh("ss", "-lnt")
+    public = []
+    for line in ssout.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        addr = parts[3]
+        if addr.endswith(":22") or addr.startswith("127.") or addr.startswith("[::1]") or addr.startswith("0.0.0.0:22") or addr == "*:22":
+            continue
+        if addr.startswith("0.0.0.0:") or addr.startswith("[::]:") or addr.startswith("*:") or (addr.count(".") == 3 and not addr.startswith("127.")):
+            # any public bind other than ssh
+            if not (addr.endswith(":22") or addr.endswith("]:22")):
+                public.append(addr)
+    out["public_listen"] = public
+    if public:
+        problems.append("non-SSH public listeners: " + ", ".join(public))
+
+    # cert (optional; skip if offline)
+    days, exp = cert_days()
+    out["cert"] = {"days_left": None if days is None else round(days, 1), "expires": exp}
+    if days is None:
+        out["cert"]["note"] = "offline or unreachable: " + str(exp)
+    elif days < 21:
+        problems.append(f"www.fizz.beer cert expires in {days:.0f} days ({exp})")
+
+    out["problems"] = problems
+    if args.json:
+        json.dump(out, sys.stdout, indent=2)
+        print()
+        return 1 if problems else 0
+
+    def line(ok, text):
+        if args.quiet and ok:
+            return
+        mark = "ok " if ok else "!! "
+        print(mark + text)
+
+    print(f"arcis-doctor  {time.strftime('%Y-%m-%d %H:%M:%S %Z')}  {out['host']}")
+    for u in UNITS:
+        d = out["units"][u]
+        st = d.get("ActiveState", "?")
+        line(st == "active", f"{u:<32} {st}/{d.get('SubState','')}")
+    for name, st, uf in llama:
+        line(st in ("active", "inactive"), f"{name:<32} {st} ({uf})")
+    for name, url in PROBES:
+        p = out["probes"][name]
+        ok = p["code"] == 200 or (name == "coven-bot" and isinstance(p["code"], int))
+        line(ok, f"probe {name:<16} {p['code']}  {p['s']:.3f}s")
+    line(mem_avail >= 2, f"mem available {mem_avail:.1f} GiB")
+    line(disk_free >= 20, f"disk free {disk_free:.1f} GiB")
+    line(bage is not None and bage <= 36 * 3600, f"nightly backup {out['backup']['path'] or 'NONE'}  age {age_h(bage)}")
+    line(hage is not None and hage <= 8 * 3600, f"hearth snapshot {out['hearth_snapshot']['path'] or 'NONE'}  age {age_h(hage)}")
+    line(d.get("ActiveState") != "failed", f"coder.service {show('coven-improve-coder.service').get('ActiveState')}")
+    line(show("coven-improve-coder.path").get("ActiveState") != "failed",
+         f"coder.path {show('coven-improve-coder.path').get('ActiveState')}  queue={jobs or 'empty'}")
+    for tu in TIMERS:
+        d = out["timers"][tu]
+        st = d.get("ActiveState") or d.get("LoadState") or "?"
+        line(st == "active" or (tu in ("arcis-certcheck.timer", "coven-improve-coder-retry.timer") and st in ("active", "inactive")),
+             f"timer {tu:<40} {st}")
+    if days is None:
+        line(True, f"cert www.fizz.beer  skipped ({exp})")
+    else:
+        line(days >= 21, f"cert www.fizz.beer  {days:.0f} days left  expires {exp}")
+    line(not public, "listen policy  SSH public, all else loopback" if not public else "listen policy  " + ", ".join(public))
+    print()
+    if problems:
+        print(f"{len(problems)} problem(s):")
+        for p in problems:
+            print("  - " + p)
+        return 1
+    print("no problems")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

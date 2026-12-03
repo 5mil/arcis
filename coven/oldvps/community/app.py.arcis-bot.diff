@@ -1,0 +1,92 @@
+--- app.py.orig	2026-11-19 14:51:18.035929596 -0500
++++ app.py	2026-11-19 14:51:18.055929648 -0500
+@@ -15,6 +15,7 @@
+ import scenarios as Sc
+ import recipebook as Rb
+ import covensso as Cs
++import arcisbot as Ab
+ import sys
+ Rb.bind(sys.modules[__name__])
+ 
+@@ -52,6 +53,7 @@
+ LEVELS = {0: 'Off', 1: 'Suggestions', 2: 'Confirm', 3: 'Auto with limits', 4: 'Full auto'}
+ ADMIN_IDS = {x.strip() for x in os.environ.get('ADMIN_DISCORD_IDS', '').split(',') if x.strip()}
+ Cs.bind(sys.modules[__name__], os.environ.get('COVEN_INTROSPECT_URL'))  # coven SSO (additive; Discord unchanged)
++Ab.bind(sys.modules[__name__])  # Arcis bot acting as a coven member (HMAC + short-lived coven SSO), SSO phase 5
+ UI_VERSION = 'stratpicker1'  # must match community.js UI_VERSION and the ?v= on portfolios.html
+ MAX_SCENARIOS = int(os.environ.get('MAX_SCENARIOS_PER_USER', str(Sc.MAX_SCENARIOS_PER_USER)))
+ _CAT = {'mtime': None, 'data': {}}
+@@ -206,12 +208,14 @@
+     c.execute('CREATE INDEX IF NOT EXISTS strategy_log_scenario ON strategy_log(scenario_id, id)')
+     Rb.init_tables(c)
+     Cs.init_tables(c)
++    Ab.init_tables(c)
+     try:
+         Rb.regenerate(c, touch_ids=set())
+     except Exception:
+         pass
+ 
+ def is_admin(uid):
++    if Ab.ACTIVE: return False  # the Arcis bot never acts with admin rights
+     return uid in ADMIN_IDS
+ 
+ def active_scenario_id(c, uid, requested=None, strict=True):
+@@ -470,8 +474,8 @@
+     c.execute('INSERT INTO holdings(scenario_id,symbol,qty) VALUES (?,?,?) ON CONFLICT(scenario_id,symbol) DO UPDATE SET qty=excluded.qty', (sid, symbol, str(held)))
+     c.execute('INSERT INTO trades(uid,scenario_id,ts,day,side,symbol,qty,price,gross,fee,request_id,origin,reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+               (uid, sid, int(time.time()), day, side, symbol, str(qty), str(px), str(gross), str(fee), rid, origin, reason))
+-    label = strategy_tag(c,sid) if origin != 'manual' else 'Manual'
+-    if origin != 'manual':
++    label = strategy_tag(c,sid) if origin not in ('manual','arcis-bot') else ('Arcis bot' if origin == 'arcis-bot' else 'Manual')
++    if origin not in ('manual','arcis-bot'):
+         setting = c.execute('SELECT level FROM strategy_settings WHERE scenario_id=?',(sid,)).fetchone()
+         if setting: label = (label or 'Strategy') + ' · level ' + str(setting['level'])
+     c.execute('UPDATE trades SET source_label=? WHERE scenario_id=? AND request_id=?',(label or 'Strategy (legacy)',sid,rid))
+@@ -540,6 +544,7 @@
+         self.connection.settimeout(10)
+     def log_message(self, *args): pass  # Never log callback codes, cookies, IDs or IPs.
+     def reply(self, status, data, cookies=(), location=None):
++        self.last_status=status
+         payload=json.dumps(data,allow_nan=False,separators=(',',':')).encode()
+         self.send_response(status)
+         self.send_header('Content-Type','application/json; charset=utf-8')
+@@ -582,8 +587,19 @@
+             except ValueError: raise Reject(400,'Invalid request.')
+             rate('ip:'+digest(ip),IP_LIMIT)
+             path=urllib.parse.urlsplit(self.path).path
+-            session=self.current()
++            self.bot=None; self.last_status=None
++            if self.headers.get(Ab.HEADER) is not None:
++                self.bot=Ab.verify(self,path,post); Ab.ACTIVE=True
++            session=Cs.attach(self) if self.bot else self.current()
+             if session: rate('user:'+session['uid'],USER_LIMIT)
++            if post and self.bot:
++                if not session: raise Reject(401,'This coven member has no paper account yet; create it on Portfolios first.')
++                if self.headers.get('Content-Type','').split(';')[0]!='application/json': raise Reject(415,'JSON required.')
++                try: body=json.loads(self.bot['raw'],parse_constant=lambda x: (_ for _ in ()).throw(ValueError()))
++                except (ValueError,UnicodeDecodeError): raise Reject(400,'Invalid JSON.')
++                if not isinstance(body,dict): raise Reject(400,'Object required.')
++                Ab.check_caps(self.bot,body)
++                return self.post(path,session,body)
+             if post:
+                 coven_only=path.startswith('/api/coven/') and self.coven
+                 if not session and not coven_only: raise Reject(401,'Please sign in.')
+@@ -605,6 +621,9 @@
+         except Exception:
+             # Deliberately do not expose exception messages, paths or SQL.
+             self.reply(500,dict(error='Service temporarily unavailable.'))
++        finally:
++            if getattr(self,'bot',None): Ab.finish(self.bot,self.last_status)
++            Ab.ACTIVE=False
+     def get(self,path,session):
+         if path=='/api/health':
+             return self.reply(200,dict(paper=True,ui_version=UI_VERSION,login_enabled=bool(CLIENT and CLIENT_SECRET),start_usd=str(START),fee_rate=str(FEE),max_trades_per_day=MAX_TRADES,tiers=Sc.tier_meta(),start_min=str(Sc.START_MIN),start_max=str(Sc.START_MAX),scenarios_cap=MAX_SCENARIOS))
+@@ -908,7 +927,7 @@
+                 if after < 0 or (side=='sell' and quantity>Decimal(held[0] if held else '0')):
+                     raise Reject(400,'Insufficient paper balance including fees.')
+                 return self.reply(200,dict(paper=True,price=str(px),qty=str(quantity),fee=str(fee),total=str(gross+fee if side=='buy' else gross-fee),cash_after=str(after),scenario_id=scid))
+-            r=execute_trade(c,scid,side,symbol,amount,px,rid)
++            r=execute_trade(c,scid,side,symbol,amount,px,rid,origin='arcis-bot' if self.bot else 'manual')
+             if r is None: return self.reply(200,dict(ok=True,duplicate=True))
+         return self.reply(200,dict(ok=True,paper=True,scenario_id=scid,**r))
+     def strategy_settings(self,uid,b):

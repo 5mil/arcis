@@ -1,0 +1,11 @@
+[Unit]
+Description=Retry queued coven-improve coder jobs every 3 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=3min
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

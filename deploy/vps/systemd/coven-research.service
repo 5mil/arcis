@@ -1,0 +1,33 @@
+[Unit]
+Description=Coven research worker (PubMed/Europe PMC + local embed/rerank/gpt-oss; literature only, no genomics compute)
+After=network-online.target llama@gpt-oss-20b.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=coven
+Group=coven
+Environment=COVEN_ROOT=/opt/coven
+ExecStart=/usr/bin/python3 /opt/coven/bin/coven-research-worker.py
+Restart=always
+RestartSec=5
+Nice=12
+CPUWeight=20
+MemoryMax=2G
+UMask=0077
+# NoNewPrivileges intentionally NOT set: the worker uses its narrow sudoers allowlist
+# (systemctl start/stop of specific llama@ units only) to run the model router / verifier swap.
+ProtectSystem=strict
+ReadWritePaths=/opt/coven/data
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+# Egress allowed (PubMed / Europe PMC) + loopback for local models. No listening socket.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

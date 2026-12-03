@@ -1,0 +1,13 @@
+zig-out/
+.zig-cache/
+wb/node_modules/
+wb/dist/
+zig-out/
+.zig-cache/
+shotgen/node_modules/
+shotgen/state*.json
+
+__pycache__/
+*.py[cod]
+
+tests/ui/site/

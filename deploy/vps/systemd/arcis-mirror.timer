@@ -1,0 +1,9 @@
+[Unit]
+Description=Weekly Arcis mirror sync (new/changed files only are re-hashed)
+
+[Timer]
+OnCalendar=Sun *-*-* 04:30:00 America/New_York
+Persistent=true
+
+[Install]
+WantedBy=timers.target

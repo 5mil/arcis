@@ -1,0 +1,13 @@
+[Unit]
+Description=Arcis daily TLS cert expiry check (www.fizz.beer; hearth alert if <21 days)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/arcis-ops/bin/arcis-certcheck
+Nice=10
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes
+# outbound HTTPS only; no bind. Offline runs skip (exit 0).

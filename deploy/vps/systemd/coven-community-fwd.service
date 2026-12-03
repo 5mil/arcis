@@ -1,0 +1,15 @@
+[Unit]
+Description=Loopback SSH forward to the community app (127.0.0.1:18765 -> old VPS 127.0.0.1:8765)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=goji
+Group=goji
+ExecStart=/usr/bin/ssh -N -i /home/goji/.ssh/community_fwd -o IdentitiesOnly=yes -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o TCPKeepAlive=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/home/goji/.ssh/known_hosts -L 127.0.0.1:18765:127.0.0.1:8765 goji@OLD_VPS
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

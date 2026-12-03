@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""arcis-watchdog (track F #29): health watchdog, run every 2 minutes by arcis-watchdog.timer (root oneshot).
+
+Checks:  arcis-engine (:8080/health), coven-bot (:8072 answers), arcis-bot (:8130/health),
+         arcis-chatq (:8150/health), arcis-openai-gateway (:8140/health), arcis-kb (:8160/health),
+         every *active* llama@<inst> unit (/health on its PORT from /etc/llama/<inst>.env), plus
+         alert-only checks for coven (:8070/coven/healthz), whisper-server, discord-bridge, tools,
+         research, webpush, failed coven/arcis/llama/whisper units, stale backups, arcis-dgb result,
+         RAM and disk.
+Acts:    restarts ONLY core units (engine, coven-bot, arcis-bot, chatq, gateway, kb) and llama@ units, and only when the unit is
+         active-but-unhealthy for 2 consecutive runs (after a 5-minute start grace), or 'failed' (core units and
+         pinned llama models). Never coven. Never starts a unit an admin stopped (inactive = intentional).
+         Max 3 restarts per unit per 6 h, then it only alerts. Skips everything while coven-promote runs, and
+         skips llama units while the improve coder holds focus.
+Alerts:  hearth inbox (/var/lib/arcis/inbox/<ms>-watchdog.json, kind "alert"; admins see it in coven's Arcis Bot
+         (hearth) -> Inbox), journald (-t arcis-watchdog), node-exporter textfile metrics. One alert per key per hour.
+No network beyond 127.0.0.1. No secrets read.
+"""
+import json, os, re, subprocess, sys, time, urllib.request, urllib.error, pwd
+
+STATE = "/var/lib/arcis-ops/watchdog"
+INBOX = "/var/lib/arcis/inbox"
+PROM = "/var/lib/prometheus/node-exporter"
+CONF = "/etc/arcis-ops/watchdog.json"
+DEFAULT = {
+    "pinned_llama": ["qwen3-4b-instruct", "qwen3-embedding-0.6b", "qwen3-reranker-0.6b"],
+    "fail_threshold": 2, "grace_s": 300, "max_restarts": 3, "restart_window_s": 6 * 3600,
+    "alert_every_s": 3600, "mem_avail_min_gb": 2.0, "disk_free_min_gb": 20,
+    "extra_alert_only": [],   # [{"name": "...", "unit": "x.service", "url": "http://127.0.0.1:PORT/..."}]
+}
+CORE = [  # unit, url, mode: 'ok200' = HTTP 200 required, 'answers' = any HTTP status (auth-protected)
+    ("arcis-engine.service", "http://127.0.0.1:8080/health", "ok200"),
+    ("coven-bot.service", "http://127.0.0.1:8072/health", "answers"),
+    ("arcis-bot.service", "http://127.0.0.1:8130/health", "ok200"),
+    ("arcis-chatq.service", "http://127.0.0.1:8150/health", "ok200"),
+    ("arcis-openai-gateway.service", "http://127.0.0.1:8140/health", "ok200"),
+    ("arcis-kb.service", "http://127.0.0.1:8160/health", "ok200"),
+]
+NEVER_RESTART = {"coven.service"}
+ALERT_ONLY = [
+    ("coven.service", "http://127.0.0.1:8070/coven/healthz", "ok200"),
+    ("whisper-server.service", "http://127.0.0.1:8120/health", "ok200"),
+    ("arcis-discord-bridge.service", "", "active"),
+    ("arcis-tools.service", "", "active"),
+    ("coven-research.service", "", "active"),
+    ("arcis-webpush.service", "", "active"),
+]
+FAILED_PREFIXES = ("coven", "arcis-", "llama@", "whisper-")
+
+def log(msg):
+    print(msg, flush=True)
+    try: subprocess.run(["logger", "-t", "arcis-watchdog", "--", msg], timeout=5)
+    except Exception: pass
+
+def conf():
+    c = dict(DEFAULT)
+    try:
+        st = os.stat(CONF)
+        if st.st_uid == 0 and not (st.st_mode & 0o022):
+            with open(CONF) as f: c.update(json.load(f))
+    except FileNotFoundError: pass
+    except Exception as e: log(f"config ignored: {e}")
+    return c
+
+def sh(*a, timeout=20):
+    r = subprocess.run(list(a), capture_output=True, text=True, timeout=timeout)
+    return r.returncode, r.stdout.strip()
+
+def unit_show(unit):
+    _, out = sh("systemctl", "show", unit, "--property=ActiveState,SubState,ActiveEnterTimestampMonotonic,UnitFileState,Result,LoadState")
+    d = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+    try: up_us = int(d.get("ActiveEnterTimestampMonotonic") or 0)
+    except ValueError: up_us = 0
+    d["age_s"] = (time.monotonic() - up_us / 1e6) if up_us else 1e9
+    return d
+
+def probe(url, mode, timeout=6):
+    t0 = time.time()
+    if mode == "active" or not url:
+        return True, "unit-active", time.time() - t0
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "arcis-watchdog"}), timeout=timeout) as r:
+            code = r.status
+    except urllib.error.HTTPError as e:
+        code = e.code
+    except Exception as e:
+        return False, f"{type(e).__name__}", time.time() - t0
+    ok = (code == 200) if mode == "ok200" else (100 <= code < 600)
+    return ok, f"HTTP {code}", time.time() - t0
+
+def load_state(name):
+    p = os.path.join(STATE, re.sub(r"[^A-Za-z0-9@._-]", "_", name) + ".json")
+    try:
+        with open(p) as f: return json.load(f)
+    except Exception: return {"fails": 0, "restarts": [], "alerts": {}}
+
+def save_state(name, s):
+    p = os.path.join(STATE, re.sub(r"[^A-Za-z0-9@._-]", "_", name) + ".json")
+    with open(p + ".tmp", "w") as f: json.dump(s, f)
+    os.replace(p + ".tmp", p)
+
+def alert(key, text, C, glob):
+    now = time.time()
+    last = glob["alerts"].get(key, 0)
+    if now - last < C["alert_every_s"]: return
+    glob["alerts"][key] = now
+    log("ALERT " + text)
+    try:
+        u = pwd.getpwnam("arcis-bot") if not INBOX.startswith("/run/arcis-wd-test") else pwd.getpwnam("root")
+        if os.path.isdir(INBOX):
+            ms = int(now * 1000)
+            p = os.path.join(INBOX, f"{ms}-watchdog.json")
+            body = json.dumps({"t": ms, "routine": "watchdog", "kind": "alert", "text": text[:2000], "token": None, "expires": 0})
+            fd = os.open(p + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f: f.write(body)
+            os.chown(p + ".tmp", u.pw_uid, u.pw_gid); os.replace(p + ".tmp", p)
+    except Exception as e:
+        log(f"inbox write failed: {e}")
+
+def promote_running():
+    _, out = sh("ps", "-eo", "args")
+    return any(re.match(r"^(/bin/bash |bash |/usr/bin/bash )?/opt/coven/bin/coven-promote\.sh\b", l) for l in out.splitlines())
+
+def coder_focus():
+    rc, out = sh("systemctl", "is-active", "coven-improve-coder.service")
+    return out in ("active", "activating")
+
+def restart(unit, why, C, st, glob):
+    if unit in NEVER_RESTART: return False
+    if os.environ.get("ARCIS_WATCHDOG_DRYRUN") == "1":
+        log(f"DRYRUN would restart {unit} ({why})"); return False
+    now = time.time()
+    st["restarts"] = [t for t in st.get("restarts", []) if now - t < C["restart_window_s"]]
+    if len(st["restarts"]) >= C["max_restarts"]:
+        alert("giveup:" + unit, f"{unit} is unhealthy ({why}) but already restarted {len(st['restarts'])}x in "
+              f"{C['restart_window_s']//3600} h; not restarting again. Check: journalctl -u {unit}", C, glob)
+        return False
+    sh("systemctl", "reset-failed", unit)
+    rc, out = sh("systemctl", "restart", unit, timeout=120)
+    st["restarts"].append(now); st["fails"] = 0
+    alert("restart:" + unit + ":" + str(int(now)), f"watchdog restarted {unit} ({why}); restart rc={rc}", C, glob)
+    return rc == 0
+
+def llama_units():
+    _, out = sh("systemctl", "list-units", "llama@*", "--all", "--plain", "--no-legend", "--no-pager")
+    res = []
+    for l in out.splitlines():
+        u = l.split()[0] if l.split() else ""
+        m = re.fullmatch(r"llama@([A-Za-z0-9._-]+)\.service", u)
+        if not m: continue
+        port = None
+        try:
+            for line in open(f"/etc/llama/{m.group(1)}.env"):
+                if line.strip().startswith("PORT="): port = int(line.split("=", 1)[1].strip().strip('"'))
+        except Exception: pass
+        res.append((u, m.group(1), port))
+    return res
+
+def main():
+    global STATE, INBOX, PROM, CORE, ALERT_ONLY
+    test = os.environ.get("ARCIS_WATCHDOG_TEST") == "1"
+    if test:   # self-test against a throwaway transient unit only (tests/test_watchdog.sh)
+        STATE, INBOX, PROM = "/run/arcis-wd-test/state", "/run/arcis-wd-test/inbox", "/nonexistent"
+        CORE = [("arcis-wd-test.service", "http://127.0.0.1:18999/health", "ok200")]; ALERT_ONLY = []
+    os.makedirs(STATE, mode=0o755, exist_ok=True)
+    C = conf()
+    if test: C.update(grace_s=0, alert_every_s=0, max_restarts=2)
+    glob = load_state("_global"); glob.setdefault("alerts", {})
+    metrics = []
+    if promote_running():
+        log("coven-promote is running; skipping this round"); return
+    checks = [(u, url, mode, "core") for u, url, mode in CORE]
+    focus = coder_focus()
+    for unit, inst, port in ([] if test else llama_units()):
+        if port: checks.append((unit, f"http://127.0.0.1:{port}/health", "ok200", "pinned" if inst in C["pinned_llama"] else "llama"))
+    for u, url, mode in ALERT_ONLY: checks.append((u, url, mode, "alert"))
+    for x in C.get("extra_alert_only") or []:
+        if isinstance(x, dict) and str(x.get("url", "")).startswith("http://127.0.0.1:"):
+            checks.append((str(x.get("unit") or x.get("name")), x["url"], "ok200", "alert"))
+    if not test:
+        for x in C.get("extra_core") or []:
+            if isinstance(x, dict) and str(x.get("url", "")).startswith("http://127.0.0.1:"):
+                checks.append((str(x.get("unit") or x.get("name")), x["url"], x.get("mode") or "ok200", "core"))
+    summary = {}
+    for unit, url, mode, cls in checks:
+        st = load_state(unit)
+        d = unit_show(unit)
+        state = d.get("ActiveState", "?")
+        healthy, why, dt = (None, state, 0.0)
+        if d.get("LoadState") == "not-found":
+            continue
+        if state == "active":
+            healthy, why, dt = probe(url, mode)
+        metrics.append((unit, 1 if healthy else 0, dt))
+        summary[unit] = {"state": state, "healthy": healthy, "why": why, "latency_s": round(dt, 3)}
+        if cls in ("llama", "pinned") and focus:
+            save_state(unit, st); continue
+        if state == "failed":
+            if cls in ("core", "pinned"):
+                restart(unit, f"unit failed ({d.get('Result')})", C, st, glob)
+            else:
+                alert("failed:" + unit, f"{unit} is in failed state ({d.get('Result')}); watchdog does not restart it", C, glob)
+        elif state == "inactive":
+            if cls == "core" and d.get("UnitFileState") == "enabled":
+                alert("inactive:" + unit, f"{unit} is enabled but stopped; watchdog leaves stopped units alone (start it if that was not intended)", C, glob)
+            st["fails"] = 0
+        elif state == "active" and not healthy:
+            if d["age_s"] < C["grace_s"]:
+                pass   # still loading (big GGUFs take up to ~2.5 min)
+            else:
+                st["fails"] = st.get("fails", 0) + 1
+                if cls == "alert":
+                    if st["fails"] >= C["fail_threshold"]:
+                        alert("unhealthy:" + unit, f"{unit} unhealthy ({why}) for {st['fails']} checks; alert only (watchdog never restarts it)", C, glob)
+                elif st["fails"] >= C["fail_threshold"]:
+                    restart(unit, f"health {why} x{st['fails']}", C, st, glob)
+        elif state == "active" and healthy:
+            st["fails"] = 0
+        save_state(unit, st)
+    # resources
+    try:
+        mi = dict((l.split(":")[0], int(l.split()[1])) for l in open("/proc/meminfo"))
+        avail_gb = mi["MemAvailable"] / 1048576
+        summary["mem_available_gb"] = round(avail_gb, 2)
+        if avail_gb < C["mem_avail_min_gb"]:
+            alert("mem", f"low RAM: {avail_gb:.1f} GiB available (threshold {C['mem_avail_min_gb']})", C, glob)
+        s = os.statvfs("/"); free_gb = s.f_bavail * s.f_frsize / 2**30
+        summary["disk_free_gb"] = round(free_gb, 1)
+        if free_gb < C["disk_free_min_gb"]:
+            alert("disk", f"low disk: {free_gb:.0f} GiB free on /", C, glob)
+    except Exception as e: log(f"resource check: {e}")
+    rc, res = sh("systemctl", "show", "arcis-dgb.service", "--property=Result")
+    if res.strip() == "Result=exit-code" and not test:
+        alert("dgb", "arcis-dgb.service (paper desk tick) last run failed; see journalctl -u arcis-dgb", C, glob)
+    if not test:
+        # failed coven/arcis/llama/whisper units (catches path/timer breakage like coder.path)
+        _, failed = sh("systemctl", "list-units", "--failed", "--plain", "--no-legend", "--no-pager")
+        names = []
+        for line in failed.splitlines():
+            name = line.split()[0] if line.split() else ""
+            if name.startswith(FAILED_PREFIXES):
+                names.append(name)
+        if names:
+            key = ",".join(sorted(names))
+            alert("failed-units:" + key, "Failed systemd units: " + key
+                  + ". Watchdog does not auto-start path/timer units; see systemctl status <unit>.", C, glob)
+        # stale nightly backup (36h) / hearth snapshot (8h)
+        def _age_h(paths):
+            mtimes = [os.path.getmtime(p) for p in paths if os.path.isfile(p)]
+            return None if not mtimes else (time.time() - max(mtimes)) / 3600
+        import glob as _glob
+        bage = _age_h(_glob.glob("/srv/arcispc/outbox/backups/arcis-backup-*.tar.zst.enc")
+                      + _glob.glob("/srv/arcispc/outbox/backups/arcis-backup-*.tar.zst.age"))
+        if bage is None:
+            alert("backup-missing", "No nightly encrypted backup bundle in /srv/arcispc/outbox/backups.", C, glob)
+        elif bage > 36:
+            alert("backup-stale", f"Nightly encrypted backup is {bage:.0f} h old (threshold 36 h). Check journalctl -u arcis-backup.", C, glob)
+        hage = _age_h(_glob.glob("/var/backups/arcis-hearth/*.arcis-hearth"))
+        if hage is None:
+            alert("hearth-snap-missing", "No hearth snapshots in /var/backups/arcis-hearth.", C, glob)
+        elif hage > 8:
+            alert("hearth-snap-stale", f"Hearth snapshot is {hage:.1f} h old (threshold 8 h). Check journalctl -u arcis-hearth-snapshot.", C, glob)
+    glob["last_run"] = time.time(); save_state("_global", glob)
+    with open(os.path.join(STATE, "status.json.tmp"), "w") as f: json.dump({"t": time.time(), "checks": summary}, f, indent=1)
+    os.replace(os.path.join(STATE, "status.json.tmp"), os.path.join(STATE, "status.json"))
+    os.chmod(os.path.join(STATE, "status.json"), 0o644)
+    if os.path.isdir(PROM):
+        lines = ["# HELP arcis_watchdog_healthy 1 if the unit answered its health check", "# TYPE arcis_watchdog_healthy gauge"]
+        lines += [f'arcis_watchdog_healthy{{unit="{u}"}} {h}' for u, h, _ in metrics]
+        lines += ["# TYPE arcis_watchdog_latency_seconds gauge"] + [f'arcis_watchdog_latency_seconds{{unit="{u}"}} {dt:.3f}' for u, _, dt in metrics]
+        lines += [f"arcis_watchdog_last_run_seconds {time.time():.0f}"]
+        p = os.path.join(PROM, "arcis_watchdog.prom")
+        with open(p + ".tmp", "w") as f: f.write("\n".join(lines) + "\n")
+        os.chmod(p + ".tmp", 0o644); os.replace(p + ".tmp", p)
+
+if __name__ == "__main__":
+    if os.geteuid() != 0: sys.exit("run as root")
+    if len(sys.argv) > 1 and sys.argv[1] == "status":
+        print(open(os.path.join(STATE, "status.json")).read()); sys.exit(0)
+    main()

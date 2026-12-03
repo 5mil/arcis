@@ -1,0 +1,16 @@
+[Unit]
+Description=Score pending improve proposals against the shared chat eval set (track F #31; never applies)
+After=arcis-engine.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/arcis-ops/bin/arcis-eval
+Nice=19
+CPUQuota=200%
+CPUWeight=20
+IOSchedulingClass=idle
+TimeoutStartSec=3h
+PrivateTmp=yes
+NoNewPrivileges=yes
+IPAddressDeny=any
+IPAddressAllow=localhost

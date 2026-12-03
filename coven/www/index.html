@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Coven · Arcis admin console</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/coven/static/app.css">
+<link rel="stylesheet" href="/coven/static/wb.css">
+<link rel="stylesheet" href="/coven/static/improve.css">
+<link rel="stylesheet" href="/assets/coven-chrome.css?v=trade1">
+<script src="/coven/static/qrcode.js" defer></script>
+<script src="/coven/static/workbenches.js" defer></script>
+<script src="/coven/static/app.js" defer></script>
+<script src="/coven/static/improve.js" defer></script>
+<script src="/assets/coven-chrome.js?v=trade1" defer></script>
+</head>
+<body>
+<div class="paper" id="banner">COVEN MODE · admin only · every action is audited · paper trading only, no wallets or live orders</div>
+<header>
+  <span class="brand">fizz.beer · <span class="vi">Coven</span></span>
+  <nav id="nav" hidden></nav>
+  <span class="spacer"></span>
+  <button id="mstat" class="mstat ghost small" hidden title="Running models vs the RAM budget (click for the Models view)"></button>
+  <span id="who" class="mu"></span>
+  <button id="logout" class="ghost" hidden>Sign out</button>
+</header>
+<div id="mwarn" class="mwarn" role="alert" hidden></div>
+<main>
+  <section id="v-login" class="auth" hidden>
+    <h1>Sign in</h1>
+    <p class="sub">Password, plus an authenticator code only if you have enrolled one. Five wrong tries lock the account and your IP for a while.</p>
+    <p class="sub" id="login-next" hidden></p>
+    <form id="f-login" autocomplete="on">
+      <label>Username <input name="username" autocomplete="username" required maxlength="32"></label>
+      <label>Password <input name="password" type="password" autocomplete="current-password" required maxlength="256"></label>
+      <label id="login-code-wrap" hidden>Authenticator code <input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6"></label>
+      <button type="submit">Sign in</button>
+    </form>
+  </section>
+  <section id="v-change" class="auth" hidden>
+    <h1>Choose a new password</h1>
+    <p class="sub">First sign-in: the generated password must be replaced. At least 12 characters.</p>
+    <form id="f-change">
+      <label>Current (generated) password <input name="current" type="password" autocomplete="current-password" required></label>
+      <label>New password <input name="new" type="password" autocomplete="new-password" required minlength="12" maxlength="256"></label>
+      <label>New password again <input name="new2" type="password" autocomplete="new-password" required minlength="12" maxlength="256"></label>
+      <button type="submit">Change password</button>
+    </form>
+  </section>
+  <section id="v-totp" class="auth" hidden>
+    <h1>Set up your authenticator</h1>
+    <p class="sub" id="totp-enroll-copy">Scan this with Google Authenticator, Aegis, 1Password, Authy or similar, then type the 6-digit code. After enrollment, every sign-in needs password + code. You can also set this up later from Account.</p>
+    <div class="qrbox"><img id="qr" alt="authenticator QR code"></div>
+    <p class="sub">Can't scan? Enter this key manually (time-based, SHA1, 6 digits, 30 s):</p>
+    <p><code id="totp-secret" class="secret"></code></p>
+    <form id="f-totp">
+      <label>6-digit code <input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required></label>
+      <div class="row">
+        <button type="submit">Confirm</button>
+        <button type="button" id="totp-later" class="ghost" hidden>Set up later</button>
+      </div>
+    </form>
+  </section>
+  <section id="v-app" hidden>
+    <div id="panel"></div>
+  </section>
+  <div id="status" role="status"></div>
+</main>
+<dialog id="confirm">
+  <form method="dialog">
+    <h3>Confirm</h3>
+    <p id="confirm-text"></p>
+    <div class="row"><button value="cancel" class="ghost">Cancel</button><button value="ok" id="confirm-ok" class="danger">Yes, do it</button></div>
+  </form>
+</dialog>
+<dialog id="pwonce" class="pwonce-dlg" aria-labelledby="pwonce-title">
+  <h3 id="pwonce-title">One-time password</h3>
+  <p class="sub" id="pwonce-who"></p>
+  <div class="row"><input id="pwonce-val" class="mono secret" readonly size="30" aria-label="one-time password"><button type="button" id="pwonce-copy" class="small">Copy</button></div>
+  <p class="sub">Shown once. It is not stored anywhere in plaintext and cannot be shown again; the member must change it at first sign-in. Send it to them over a private channel. If it is lost, use Reset password.</p>
+  <p class="sub" id="pwonce-msg" role="status"></p>
+  <div class="row"><button type="button" id="pwonce-done">I've saved it, close</button></div>
+</dialog>
+</body>
+</html>

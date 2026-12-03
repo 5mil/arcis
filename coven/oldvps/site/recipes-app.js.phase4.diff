@@ -1,0 +1,53 @@
+--- /tmp/p4/recipes-app.js.orig	2026-11-19 13:37:58.272716323 -0500
++++ recipes-app.js	2026-11-19 13:41:54.473427957 -0500
+@@ -247,6 +247,7 @@
+       if (signedIn) signedIn.hidden = true;
+       const login = $('login-btn');
+       if (login) login.href = nextLogin('/recipes/new/' + (editId ? '?id=' + editId : ''));
++      covenOption(editId);
+       return;
+     }
+     me.logged_in = true;
+@@ -299,7 +300,42 @@
+     });
+   }
+ 
++  // Site sign-in chrome (coven SSO): every recipes page, including pages the generator writes, loads it from here.
++  function loadChrome() {
++    if (document.getElementById('coven-chrome-js')) return;
++    const css = document.createElement('link'); css.rel = 'stylesheet'; css.href = '/assets/coven-chrome.css?v=sso4'; document.head.appendChild(css);
++    const js = document.createElement('script'); js.id = 'coven-chrome-js'; js.src = '/assets/coven-chrome.js?v=sso4'; js.defer = true; document.head.appendChild(js);
++  }
++
++  // Signed out of recipes: offer the coven login next to Discord, or point a coven member without a paper account
++  // at Portfolios (recipes are credited to the paper account's name).
++  async function covenOption(editId) {
++    const panel = $('signed-out');
++    if (!panel || $('coven-login-btn')) return;
++    const actions = panel.querySelector('.actions') || panel;
++    let st = null;
++    try { const r = await fetch('/api/coven/status', { credentials: 'same-origin', cache: 'no-store' }); if (r.ok) st = await r.json(); } catch (e) { st = null; }
++    const back = '/recipes/new/' + (editId ? '?id=' + editId : '');
++    if (st && st.signed_in && !st.paper_account) {
++      const p = document.createElement('p');
++      p.className = 'sub';
++      p.id = 'coven-login-btn';
++      p.append('Signed in as ' + (st.display || st.user) + '. Create your paper account on ');
++      const a = document.createElement('a'); a.href = '/portfolios.html'; a.textContent = 'Portfolios';
++      p.append(a, ' first; recipes are credited to that account.');
++      panel.appendChild(p);
++      return;
++    }
++    const a = document.createElement('a');
++    a.id = 'coven-login-btn';
++    a.className = 'secondary';
++    a.href = '/coven/?next=' + encodeURIComponent(back);
++    a.textContent = 'Sign in with coven';
++    actions.append(' ', a);
++  }
++
+   document.addEventListener('DOMContentLoaded', function () {
++    loadChrome();
+     bindIndex();
+     bindForm();
+     const ratings = $('ratings');
